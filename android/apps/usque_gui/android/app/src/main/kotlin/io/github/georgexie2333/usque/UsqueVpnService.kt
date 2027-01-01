@@ -1747,7 +1747,7 @@ class UsqueVpnService : VpnService() {
                 fail(generation, failure.code, failure.message, failure.gateStatus, failure.details)
                 return
             }
-            if (profile.vpnGateEnabled) {
+            if (profile.vpnGateEnabled && !VoraGoEngine.isActive()) {
                 val finalNetwork =
                     try {
                         val native = awaitFinalNetwork(generation, JSONObject(profileJson).optBoolean("continuous"))
