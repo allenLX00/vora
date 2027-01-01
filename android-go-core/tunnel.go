@@ -79,13 +79,19 @@ func (t *activeTunnel) dialTarget(ctx context.Context, host string, port int) (n
 }
 
 func (t *activeTunnel) measureSustainedSpeed(ctx context.Context) (int64, string) {
-	// Fast parallel-safe data-plane probe (4.5s budget): verify real Exit IP first,
-	// then run a quick 128 KiB throughput burst so connect time stays ~2-4s.
-	pCtx, cancel := context.WithTimeout(ctx, 4500*time.Millisecond)
+	// Fast parallel-safe data-plane probe: give two-hop chained exits enough
+	// budget for WG handshake + proxy CONNECT + TLS (~6s), while keeping direct WARP snappy (~3.5s).
+	ipBudget := 3500 * time.Millisecond
+	totalBudget := 5500 * time.Millisecond
+	if t.cfg.ChainExit.enabled() {
+		ipBudget = 6500 * time.Millisecond
+		totalBudget = 8500 * time.Millisecond
+	}
+	pCtx, cancel := context.WithTimeout(ctx, totalBudget)
 	defer cancel()
 
 	client := &http.Client{
-		Timeout: 4500 * time.Millisecond,
+		Timeout: totalBudget,
 		Transport: &http.Transport{
 			DialContext: func(c context.Context, network, addr string) (net.Conn, error) {
 				h, pStr, err := net.SplitHostPort(addr)
@@ -99,9 +105,9 @@ func (t *activeTunnel) measureSustainedSpeed(ctx context.Context) (int64, string
 		},
 	}
 
-	// 1. Fetch Exit IP via direct IP trace (zero DNS overhead, 2.5s budget)
+	// 1. Fetch Exit IP via direct IP trace (zero DNS overhead)
 	exitIP := ""
-	ipCtx, ipCancel := context.WithTimeout(pCtx, 2500*time.Millisecond)
+	ipCtx, ipCancel := context.WithTimeout(pCtx, ipBudget)
 	if req, err := http.NewRequestWithContext(ipCtx, http.MethodGet, "https://1.1.1.1/cdn-cgi/trace", nil); err == nil {
 		if resp, err := client.Do(req); err == nil {
 			if body, err := io.ReadAll(io.LimitReader(resp.Body, 4096)); err == nil {

@@ -82,7 +82,11 @@ func StartTunnel(tunFd int, configJSON string, configDir string, protector Socke
 		bps    int64
 		exitIP string
 	}
-	raceCtx, raceCancel := context.WithTimeout(ctx, 5*time.Second)
+	raceBudget := 6 * time.Second
+	if cfg.ChainExit.enabled() {
+		raceBudget = 9 * time.Second
+	}
+	raceCtx, raceCancel := context.WithTimeout(ctx, raceBudget)
 	resCh := make(chan raceResult, maxTry)
 	for i := 0; i < maxTry; i++ {
 		ep := candidates[i]
