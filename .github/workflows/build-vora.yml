@@ -278,7 +278,7 @@ jobs:
           - **全新品牌与低眩光护眼配色**：VORA 曜石翡翠（Obsidian Slate & Calm Emerald），翡翠 Squircle \`V\` 标，默认跟随系统明暗主题
           - **Windows (amd64)**：Lite & Portable 双包，内嵌 VORA 图标与蓝→绿两跳世界地图
           - **macOS (Native)**：原生 Swift 菜单栏 18×18 图标 + 曜石翡翠 WebUI 两跳世界地图
-          - **Android (arm64-v8a)**：集成 Windows 同源 **Go WARP WireGuard 核心（`libvoracore.so`）** — 32 并发真实 Noise_IKpsk2 握手端点测速 + 512 KiB 稳态吞吐优选（384 KB/s 保底）+ Go 原生 HTTP CONNECT / SOCKS5 链式出口 + `tun2socks` MTU 1400 全机 TUN，保留 VORA 曜石翡翠 UI 零回退与 Psiphon / MASQUE 兼容"
+          - **Android (arm64-v8a)**：集成 Windows 同源 **Go WARP WireGuard 核心（\`libvoracore.so\`）** — 32 并发真实 Noise_IKpsk2 握手端点测速 + 512 KiB 稳态吞吐优选（384 KB/s 保底）+ Go 原生 HTTP CONNECT / SOCKS5 链式出口 + \`tun2socks\` MTU 1400 全机 TUN，保留 VORA 曜石翡翠 UI 零回退与 Psiphon / MASQUE 兼容"
           if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload "$TAG" dist-release/* --clobber --repo "${{ github.repository }}"
           else
