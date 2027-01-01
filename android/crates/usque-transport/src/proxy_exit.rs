@@ -328,11 +328,11 @@ async fn http_connect(
         .write_all(request.as_bytes())
         .await
         .map_err(|_| {
-            tracing::warn!(target = %target.authority(), "HTTP CONNECT write failed");
+            tracing::warn!(authority = %target.authority(), "HTTP CONNECT write failed");
             DialError::Closed
         })?;
     stream.flush().await.map_err(|_| {
-        tracing::warn!(target = %target.authority(), "HTTP CONNECT flush failed");
+        tracing::warn!(authority = %target.authority(), "HTTP CONNECT flush failed");
         DialError::Closed
     })?;
     // Read exactly the header: bytes following it already belong to the target.
@@ -340,12 +340,12 @@ async fn http_connect(
         let mut header = Vec::new();
         loop {
             if header.len() >= 16 * 1024 {
-                tracing::warn!(target = %target.authority(), "HTTP CONNECT response header exceeded 16 KiB");
+                tracing::warn!(authority = %target.authority(), "HTTP CONNECT response header exceeded 16 KiB");
                 return Err(DialError::Protocol);
             }
             let byte = stream.read_u8().await.map_err(|_| {
                 tracing::warn!(
-                    target = %target.authority(),
+                    authority = %target.authority(),
                     bytes_read = header.len(),
                     "HTTP CONNECT upstream closed before completing response headers"
                 );
@@ -363,7 +363,7 @@ async fn http_connect(
         let line = std::str::from_utf8(line).map_err(|_| DialError::Protocol)?;
         let mut parts = line.split_ascii_whitespace();
         if !matches!(parts.next(), Some("HTTP/1.0" | "HTTP/1.1")) {
-            tracing::warn!(target = %target.authority(), status_line = %line.trim(), "HTTP CONNECT invalid status line");
+            tracing::warn!(authority = %target.authority(), status_line = %line.trim(), "HTTP CONNECT invalid status line");
             return Err(DialError::Protocol);
         }
         let fields = header.split(|b| *b == b'\n').skip(1);
@@ -375,7 +375,7 @@ async fn http_connect(
             }
             count += 1;
             let Some(colon) = field.iter().position(|b| *b == b':') else {
-                tracing::warn!(target = %target.authority(), "HTTP CONNECT malformed response header line");
+                tracing::warn!(authority = %target.authority(), "HTTP CONNECT malformed response header line");
                 return Err(DialError::Protocol);
             };
             if count > 128 || colon == 0 {
@@ -393,7 +393,7 @@ async fn http_connect(
         if (100..200).contains(&code) && code != 101 {
             continue;
         }
-        tracing::warn!(target = %target.authority(), status_code = code, "HTTP CONNECT rejected by upstream proxy");
+        tracing::warn!(authority = %target.authority(), status_code = code, "HTTP CONNECT rejected by upstream proxy");
         return Err(DialError::Rejected(code));
     }
     Err(DialError::Protocol)
