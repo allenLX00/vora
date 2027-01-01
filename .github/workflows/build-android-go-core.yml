@@ -1,4 +1,4 @@
-name: Build Android Go Core (gomobile AAR)
+name: Build VORA Android Go-Core Release APK
 
 on:
   workflow_dispatch:
@@ -7,15 +7,20 @@ on:
       - feat/android-go-core
 
 permissions:
-  contents: read
+  contents: write
+
+env:
+  APP_VERSION: "4.6.20"
+  CARGO_TERM_COLOR: always
+  CMAKE_GENERATOR: Ninja
+  FLUTTER_COMMIT: 84fc5cbb223bc12f83d65b647ff8a56caf779ffd
+  FLUTTER_VERSION: 3.44.7
 
 jobs:
-  build-go-aar:
-    name: Build vora_go_core.aar (arm64-v8a)
+  build-android-go-apk:
+    name: Build VORA Android Go-Core APK (arm64-v8a)
     runs-on: ubuntu-24.04
-    defaults:
-      run:
-        working-directory: android-go-core
+    timeout-minutes: 240
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -25,40 +30,107 @@ jobs:
         with:
           go-version: "1.24.3"
 
-      - name: Install Android NDK 29 and Java 17
+      - name: Install Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
 
-      - name: Setup Android SDK & NDK
+      - name: Install Flutter ${{ env.FLUTTER_VERSION }}
         run: |
           set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/flutter"
+          git -C "$RUNNER_TEMP/flutter" init
+          git -C "$RUNNER_TEMP/flutter" remote add origin https://github.com/flutter/flutter.git
+          git -C "$RUNNER_TEMP/flutter" fetch --depth 1 origin "refs/tags/$FLUTTER_VERSION:refs/tags/$FLUTTER_VERSION"
+          git -C "$RUNNER_TEMP/flutter" checkout --detach "refs/tags/$FLUTTER_VERSION"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+
+      - name: Install Rust and Android NDK 29
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.97.1 --profile minimal --component clippy
+          rustup default 1.97.1
+          rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
           android_sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
           test -n "$android_sdk"
           "$android_sdk/cmdline-tools/latest/bin/sdkmanager" \
             "platforms;android-36" \
-            "ndk;29.0.14206865"
+            "build-tools;36.0.0" \
+            "ndk;29.0.14206865" \
+            "cmake;3.22.1"
           echo "ANDROID_NDK_HOME=$android_sdk/ndk/29.0.14206865" >> "$GITHUB_ENV"
 
-      - name: Tidy Go dependencies and run unit tests
+      - name: Test and compile vora_go_core.aar (gomobile android/arm64)
+        working-directory: android-go-core
         run: |
           set -euo pipefail
           go mod tidy
           go test -v ./...
-
-      - name: Install gomobile and bind vora_go_core.aar (android/arm64)
-        run: |
-          set -euo pipefail
           go install golang.org/x/mobile/cmd/gomobile@latest
           go install golang.org/x/mobile/cmd/gobind@latest
           go get golang.org/x/mobile/bind
           gomobile init
-          gomobile bind -v -androidapi 26 -target=android/arm64 -ldflags="-s -w" -o vora_go_core.aar .
-          ls -lh vora_go_core.aar
+          mkdir -p ../android/apps/usque_gui/android/app/libs
+          gomobile bind -v -androidapi 26 -target=android/arm64 -ldflags="-s -w" \
+            -o ../android/apps/usque_gui/android/app/libs/vora_go_core.aar .
+          ls -lh ../android/apps/usque_gui/android/app/libs/vora_go_core.aar
 
-      - name: Upload vora_go_core.aar artifact
+      - name: Resolve Flutter packages
+        working-directory: android/apps/usque_gui
+        run: flutter --suppress-analytics pub get --enforce-lockfile
+
+      - name: Create build-only signing keystore
+        env:
+          STORE_PASSWORD: vora-ci-signing-password
+        run: |
+          keytool -genkeypair \
+            -keystore "$RUNNER_TEMP/vora-ci.jks" \
+            -storepass "$STORE_PASSWORD" \
+            -keypass "$STORE_PASSWORD" \
+            -alias vora-ci \
+            -keyalg RSA \
+            -keysize 3072 \
+            -validity 365 \
+            -dname "CN=VORA CI Build, O=VORA, C=XX"
+
+      - name: Build VORA Android Go-Core Release APK (arm64-v8a)
+        working-directory: android/apps/usque_gui
+        env:
+          USQUE_ANDROID_ABI: arm64-v8a
+          USQUE_ANDROID_KEYSTORE: ${{ runner.temp }}/vora-ci.jks
+          USQUE_ANDROID_STORE_PASSWORD: vora-ci-signing-password
+          USQUE_ANDROID_KEY_ALIAS: vora-ci
+          USQUE_ANDROID_KEY_PASSWORD: vora-ci-signing-password
+        run: |
+          flutter --suppress-analytics build apk \
+            --release \
+            --target-platform android-arm64 \
+            --no-pub
+
+      - name: Upload Go-Core APK & AAR artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: VORA-Android-GoCore-AAR
-          path: android-go-core/vora_go_core.aar
+          name: VORA-Android-GoCore-arm64-v8a
+          path: |
+            android/apps/usque_gui/build/app/outputs/flutter-apk/app-release.apk
+            android/apps/usque_gui/android/app/libs/vora_go_core.aar
+
+      - name: Publish Go-Core Android Pre-Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="v${APP_VERSION}-vora-go-android"
+          mkdir -p dist-go
+          cp android/apps/usque_gui/build/app/outputs/flutter-apk/app-release.apk "dist-go/VORA-GoCore-v${APP_VERSION}-android-arm64-v8a.apk"
+          (cd dist-go && sha256sum * > SHA256SUMS.txt)
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist-go/* --clobber --repo "${{ github.repository }}"
+          else
+            gh release create "$TAG" dist-go/* \
+              --repo "${{ github.repository }}" \
+              --prerelease \
+              --title "VORA ${TAG} (Android Go WARP WireGuard Core)" \
+              --notes "Android 端集成 Windows v4.6.19 同源 Go WARP WireGuard 内核（32 并发真实 Noise_IKpsk2 握手端点测速 + 512 KiB 稳态吞吐优选 + HTTP/SOCKS5 链式出口 + tun2socks 全机 TUN + VORA 曜石翡翠 UI 零回退）。"
+          fi

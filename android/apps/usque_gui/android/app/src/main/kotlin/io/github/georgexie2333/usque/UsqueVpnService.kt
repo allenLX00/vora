@@ -1705,7 +1705,14 @@ class UsqueVpnService : VpnService() {
             val proxyPassword = loadProxyPassword(profile.id, profileJson)
             val startResult =
                 try {
-                    if (profile.vpnGateEnabled) {
+                    if (VoraGoEngine.shouldHandle(this, profileJson)) {
+                        VoraGoEngine.start(
+                            descriptor.fd,
+                            profileJson,
+                            File(noBackupFilesDir, "usque_config"),
+                            this,
+                        )
+                    } else if (profile.vpnGateEnabled) {
                         NativeEngine.startProxy(profileJson, secret, proxyPassword, this)
                     } else {
                         NativeEngine.start(
@@ -2273,7 +2280,8 @@ class UsqueVpnService : VpnService() {
     }
 
     private fun stopNativeRuntime(ticket: Long): Boolean {
-        val confirmed = NativeEngine.stop()
+        val goConfirmed = VoraGoEngine.stop()
+        val confirmed = goConfirmed && NativeEngine.stop()
         nativeStops.complete(ticket, confirmed)
         recordLog(
             if (confirmed) {

@@ -14,3 +14,9 @@
 -keepclassmembers class * {
     @androidx.annotation.Keep <methods>;
 }
+
+# Preserve gomobile Go runtime & voracore JNI bridge classes under R8
+-keep class go.** { *; }
+-keep class voracore.** { *; }
+-dontwarn go.**
+-dontwarn voracore.**
