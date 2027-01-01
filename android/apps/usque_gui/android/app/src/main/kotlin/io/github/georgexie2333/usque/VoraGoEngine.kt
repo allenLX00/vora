@@ -140,6 +140,18 @@ internal object VoraGoEngine {
             out.put("exit_ip", exitIp)
             out.put("exit_ipv4", exitIp)
         }
+        val exitCountry = st.optString("exit_country", "")
+        if (exitCountry.isNotEmpty()) {
+            out.put("exit_country", exitCountry)
+        }
+        val exitCountryCode = st.optString("exit_country_code", "")
+        if (exitCountryCode.isNotEmpty()) {
+            out.put("exit_country_code", exitCountryCode)
+        }
+        val exitCity = st.optString("exit_city", "")
+        if (exitCity.isNotEmpty()) {
+            out.put("exit_city", exitCity)
+        }
         val ep = st.optString("active_endpoint", "")
         if (ep.isNotEmpty()) {
             out.put("endpoint", ep)

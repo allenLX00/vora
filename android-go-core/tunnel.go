@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -36,39 +37,111 @@ type TunnelConfig struct {
 
 // TunnelStatus is returned as JSON by GetStatusJSON() for 1Hz Flutter UI polling.
 type TunnelStatus struct {
-	State          string `json:"state"` // "disconnected", "connecting", "connected", "error"
-	Protocol       string `json:"protocol"`
-	ActiveEndpoint string `json:"active_endpoint"`
-	ExitIP         string `json:"exit_ip"`
-	RTTMs          int64  `json:"rtt_ms"`
-	SpeedBps       int64  `json:"speed_bps"`
-	RxBytes        int64  `json:"rx_bytes"`
-	TxBytes        int64  `json:"tx_bytes"`
-	RxBps          int64  `json:"rx_bps"`
-	TxBps          int64  `json:"tx_bps"`
-	Error          string `json:"error,omitempty"`
+	State           string `json:"state"` // "disconnected", "connecting", "connected", "error"
+	Protocol        string `json:"protocol"`
+	ActiveEndpoint  string `json:"active_endpoint"`
+	ExitIP          string `json:"exit_ip"`
+	ExitCountry     string `json:"exit_country,omitempty"`
+	ExitCountryCode string `json:"exit_country_code,omitempty"`
+	ExitCity        string `json:"exit_city,omitempty"`
+	RTTMs           int64  `json:"rtt_ms"`
+	SpeedBps        int64  `json:"speed_bps"`
+	RxBytes         int64  `json:"rx_bytes"`
+	TxBytes         int64  `json:"tx_bytes"`
+	RxBps           int64  `json:"rx_bps"`
+	TxBps           int64  `json:"tx_bps"`
+	Error           string `json:"error,omitempty"`
 }
 
 type activeTunnel struct {
-	ctx        context.Context
-	cancel     context.CancelFunc
-	dev        *device.Device
-	tnet       *netstack.Net
-	bind       *warpProtectedBind
-	tunFile    *os.File
-	httpLn     net.Listener
-	socksLn    net.Listener
-	cfg        TunnelConfig
-	endpoint   string
-	rttMs      int64
-	speedBps   int64
-	exitIP     atomic.Value // string
-	state      atomic.Value // string
-	lastErr    atomic.Value // string
-	rxBytes    atomic.Int64
-	txBytes    atomic.Int64
-	rxBps      atomic.Int64
-	txBps      atomic.Int64
+	ctx             context.Context
+	cancel          context.CancelFunc
+	dev             *device.Device
+	tnet            *netstack.Net
+	bind            *warpProtectedBind
+	tunFile         *os.File
+	httpLn          net.Listener
+	socksLn         net.Listener
+	domains         *domainCache
+	cfg             TunnelConfig
+	endpoint        string
+	rttMs           int64
+	speedBps        int64
+	exitIP          atomic.Value // string
+	exitCountry     atomic.Value // string
+	exitCountryCode atomic.Value // string
+	exitCity        atomic.Value // string
+	state           atomic.Value // string
+	lastErr         atomic.Value // string
+	rxBytes         atomic.Int64
+	txBytes         atomic.Int64
+	rxBps           atomic.Int64
+	txBps           atomic.Int64
+}
+
+func (t *activeTunnel) fetchExitGeoIP() {
+	gCtx, cancel := context.WithTimeout(t.ctx, 8*time.Second)
+	defer cancel()
+	client := &http.Client{
+		Timeout: 8 * time.Second,
+		Transport: &http.Transport{
+			DialContext: func(c context.Context, network, addr string) (net.Conn, error) {
+				h, pStr, err := net.SplitHostPort(addr)
+				if err != nil {
+					return nil, err
+				}
+				p, _ := strconv.Atoi(pStr)
+				return t.dialTarget(c, h, p)
+			},
+			DisableKeepAlives: true,
+		},
+	}
+	if req, err := http.NewRequestWithContext(gCtx, http.MethodGet, "https://api.ip.sb/geoip", nil); err == nil {
+		req.Header.Set("User-Agent", "curl/8.0")
+		if resp, err := client.Do(req); err == nil {
+			defer resp.Body.Close()
+			if body, err := io.ReadAll(io.LimitReader(resp.Body, 4096)); err == nil {
+				var g struct {
+					IP          string `json:"ip"`
+					Country     string `json:"country"`
+					CountryCode string `json:"country_code"`
+					City        string `json:"city"`
+				}
+				if json.Unmarshal(body, &g) == nil && g.CountryCode != "" {
+					if g.IP != "" {
+						t.exitIP.Store(g.IP)
+					}
+					t.exitCountry.Store(g.Country)
+					t.exitCountryCode.Store(strings.ToUpper(g.CountryCode))
+					t.exitCity.Store(g.City)
+					return
+				}
+			}
+		}
+	}
+	if req, err := http.NewRequestWithContext(gCtx, http.MethodGet, "http://ip-api.com/json/?fields=status,country,countryCode,city,query", nil); err == nil {
+		req.Header.Set("User-Agent", "curl/8.0")
+		if resp, err := client.Do(req); err == nil {
+			defer resp.Body.Close()
+			if body, err := io.ReadAll(io.LimitReader(resp.Body, 4096)); err == nil {
+				var g struct {
+					Status      string `json:"status"`
+					Country     string `json:"country"`
+					CountryCode string `json:"countryCode"`
+					City        string `json:"city"`
+					Query       string `json:"query"`
+				}
+				if json.Unmarshal(body, &g) == nil && g.CountryCode != "" {
+					if g.Query != "" {
+						t.exitIP.Store(g.Query)
+					}
+					t.exitCountry.Store(g.Country)
+					t.exitCountryCode.Store(strings.ToUpper(g.CountryCode))
+					t.exitCity.Store(g.City)
+				}
+			}
+		}
+	}
 }
 
 func (t *activeTunnel) dialTarget(ctx context.Context, host string, port int) (net.Conn, error) {
@@ -356,6 +429,49 @@ func (t *activeTunnel) handleSOCKS5Client(client net.Conn) {
 		t.handleSOCKS5UDPAssociate(client)
 		return
 	}
+
+	// Recover domain name for raw-IP TCP connections from Android tun0 so
+	// residential HTTP proxies (which reject raw-IP CONNECT) work 100%.
+	isRawIP := net.ParseIP(host) != nil
+	if isRawIP && t.domains != nil {
+		if dom := t.domains.lookup(host); dom != "" {
+			host = dom
+			isRawIP = false
+		}
+	}
+
+	// Layer 2 fallback: if still a raw IP under a chained HTTP/SOCKS5 exit,
+	// accept SOCKS5 first, peek the client's TLS ClientHello SNI or HTTP Host header,
+	// then dial the chained exit with the sniffed domain name!
+	if isRawIP && t.cfg.ChainExit.enabled() && (port == 443 || port == 80 || port == 8443 || port == 8080) {
+		_, _ = client.Write([]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0})
+		_ = client.SetReadDeadline(time.Now().Add(3 * time.Second))
+		peek := make([]byte, 4096)
+		n, err := client.Read(peek)
+		_ = client.SetReadDeadline(zeroTime)
+		if err != nil || n == 0 {
+			return
+		}
+		if sni := sniffTLSSNI(peek[:n]); sni != "" {
+			host = sni
+		} else if httpHost := sniffHTTPHost(peek[:n]); httpHost != "" {
+			host = httpHost
+		}
+		dialCtx, cancel := context.WithTimeout(t.ctx, 15*time.Second)
+		upstream, err := t.dialTarget(dialCtx, host, port)
+		cancel()
+		if err != nil {
+			return
+		}
+		defer upstream.Close()
+		if _, err := upstream.Write(peek[:n]); err != nil {
+			return
+		}
+		t.txBytes.Add(int64(n))
+		t.relayBidirectional(client, upstream)
+		return
+	}
+
 	dialCtx, cancel := context.WithTimeout(t.ctx, 15*time.Second)
 	upstream, err := t.dialTarget(dialCtx, host, port)
 	cancel()
@@ -457,6 +573,9 @@ func (t *activeTunnel) forwardSOCKS5UDPPacket(
 			dnsResp, err = t.queryDNSOverTCP(ctx, "1.1.1.1", 53, payload)
 		}
 		if err == nil && len(dnsResp) > 0 {
+			if t.domains != nil {
+				t.domains.recordDNSResponse(dnsResp)
+			}
 			out := make([]byte, len(socksHdr)+len(dnsResp))
 			copy(out, socksHdr)
 			copy(out[len(socksHdr):], dnsResp)

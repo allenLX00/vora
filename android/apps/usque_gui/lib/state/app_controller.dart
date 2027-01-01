@@ -1193,7 +1193,7 @@ class AppController extends ChangeNotifier {
     unawaited(_updateDownloader.cleanupStale());
     if (updateChecksEnabled && !_startupUpdateCheckStarted) {
       _startupUpdateCheckStarted = true;
-      unawaited(_checkForUpdates(manual: false, silent: true));
+      // Upstream usque update check disabled for VORA brand builds.
     }
     // Rendering can proceed after the deadline; a late bootstrap still checks
     // the user's current intent before it may auto-connect.
@@ -2899,61 +2899,14 @@ class AppController extends ChangeNotifier {
     required bool manual,
     required bool silent,
   }) async {
-    if (updateOperationActive || _clearing) return;
-    final generation = ++_updateOperationGeneration;
-    updatePhase = UpdateOperationPhase.checking;
+    // VORA is independent of upstream usque releases; never nag with usque update prompts.
+    updateResult = null;
     updateError = null;
+    updatePhase = UpdateOperationPhase.idle;
+    if (!silent) {
+      lastNotice = strings.get('already_latest');
+    }
     _notifyListeners();
-    if (silent) {
-      try {
-        final result = await _engine.checkForUpdates(manual: manual);
-        if (_disposed || generation != _updateOperationGeneration) {
-          return;
-        }
-        await _applyUpdateResult(result, generation);
-        if (_disposed || generation != _updateOperationGeneration) return;
-        if (result.available) {
-          lastNotice =
-              '${strings.get('update_available')} ${result.version ?? ''}'
-                  .trim();
-        }
-        _notifyListeners();
-      } on Object {
-        // Automatic checks are optional and must not affect tunnel state.
-        if (!_disposed &&
-            generation == _updateOperationGeneration &&
-            updatePhase == UpdateOperationPhase.checking) {
-          updatePhase = updateResult?.available == true
-              ? UpdateOperationPhase.available
-              : UpdateOperationPhase.idle;
-          _notifyListeners();
-        }
-      }
-      return;
-    }
-
-    UpdateCheckResult? checked;
-    final success = await _run(() async {
-      checked = await _engine.checkForUpdates(manual: manual);
-    }, affectsConnection: false);
-    if (success &&
-        checked != null &&
-        generation == _updateOperationGeneration) {
-      await _applyUpdateResult(checked!, generation);
-      if (_disposed || generation != _updateOperationGeneration) return;
-      lastNotice = checked!.available
-          ? '${strings.get('update_available')} ${checked!.version ?? ''}'
-                .trim()
-          : strings.get('already_latest');
-      _notifyListeners();
-    } else if (!_disposed &&
-        generation == _updateOperationGeneration &&
-        updatePhase == UpdateOperationPhase.checking) {
-      updatePhase = updateResult?.available == true
-          ? UpdateOperationPhase.available
-          : UpdateOperationPhase.idle;
-      _notifyListeners();
-    }
   }
 
   Future<void> _applyUpdateResult(

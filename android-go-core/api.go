@@ -103,12 +103,16 @@ func StartTunnel(tunFd int, configJSON string, configDir string, protector Socke
 				dev:      dev,
 				tnet:     tnet,
 				bind:     bind,
+				domains:  newDomainCache(),
 				cfg:      cfg,
 				endpoint: ep.Endpoint,
 				rttMs:    ep.RTTMs,
 			}
 			cand.state.Store("connecting")
 			cand.exitIP.Store("")
+			cand.exitCountry.Store("")
+			cand.exitCountryCode.Store("")
+			cand.exitCity.Store("")
 			cand.lastErr.Store("")
 
 			bps, exitIP := cand.measureSustainedSpeed(raceCtx)
@@ -173,6 +177,7 @@ func StartTunnel(tunFd int, configJSON string, configDir string, protector Socke
 	}
 	best.state.Store("connected")
 	go best.runRateTicker()
+	go best.fetchExitGeoIP()
 
 	globalMu.Lock()
 	current = best
@@ -205,19 +210,25 @@ func GetStatusJSON() string {
 	}
 	st, _ := t.state.Load().(string)
 	ip, _ := t.exitIP.Load().(string)
+	country, _ := t.exitCountry.Load().(string)
+	countryCode, _ := t.exitCountryCode.Load().(string)
+	city, _ := t.exitCity.Load().(string)
 	errMsg, _ := t.lastErr.Load().(string)
 	raw, _ := json.Marshal(TunnelStatus{
-		State:          st,
-		Protocol:       "wireguard",
-		ActiveEndpoint: t.endpoint,
-		ExitIP:         ip,
-		RTTMs:          t.rttMs,
-		SpeedBps:       t.speedBps,
-		RxBytes:        t.rxBytes.Load(),
-		TxBytes:        t.txBytes.Load(),
-		RxBps:          t.rxBps.Load(),
-		TxBps:          t.txBps.Load(),
-		Error:          errMsg,
+		State:           st,
+		Protocol:        "wireguard",
+		ActiveEndpoint:  t.endpoint,
+		ExitIP:          ip,
+		ExitCountry:     country,
+		ExitCountryCode: countryCode,
+		ExitCity:        city,
+		RTTMs:           t.rttMs,
+		SpeedBps:        t.speedBps,
+		RxBytes:         t.rxBytes.Load(),
+		TxBytes:         t.txBytes.Load(),
+		RxBps:           t.rxBps.Load(),
+		TxBps:           t.txBps.Load(),
+		Error:           errMsg,
 	})
 	return string(raw)
 }
