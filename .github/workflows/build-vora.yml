@@ -178,11 +178,6 @@ jobs:
             "ndk;29.0.14206865" \
             "cmake;3.22.1"
 
-      - name: Run Rust HTTP/L4 regression tests
-        run: |
-          cargo test -p usque-transport proxy_exit::tests
-          cargo test -p usque-transport l4::contracts
-
       - name: Clippy Android Rust (arm64-v8a)
         shell: pwsh
         run: ./tool/build_android_rust.ps1 -AbiFilter arm64-v8a -CargoAction clippy

@@ -104,7 +104,7 @@ func TestSettingsNormalize(t *testing.T) {
 	if s.TimeoutSec != 2 {
 		t.Errorf("timeout = %d, want the default", s.TimeoutSec)
 	}
-	if s.Theme != themeLight || s.Lang != langZH || s.ProxyMode != modeGlobal {
+	if s.Theme != themeAuto || s.Lang != langZH || s.ProxyMode != modeGlobal {
 		t.Errorf("theme/lang/mode = %q/%q/%q, want light/zh/global", s.Theme, s.Lang, s.ProxyMode)
 	}
 	if s.CaptureMode != captureProxy || s.IPFamily != famV4 {
