@@ -383,10 +383,14 @@ class UsqueVpnService : VpnService() {
 
     // Called by JNI before permitting ordinary HTTP or temporary WARP egress.
     @Keep
-    fun cataloguePhysicalAllowed(): Boolean =
-        !destroyed && tunnel.get() == null && !nativeRuntimeActive.get() &&
-            !runtimeReconfigureInFlight && snapshotState.phase in setOf("disconnected", "error") &&
-            !(Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && isLockdownEnabled)
+    fun cataloguePhysicalAllowed(): Boolean {
+        if (destroyed) return false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && isLockdownEnabled) return false
+        // When Go WARP WireGuard is active, tun0 already routes all normal HTTP cleanly through WARP.
+        if (VoraGoEngine.isActive()) return true
+        return tunnel.get() == null && !nativeRuntimeActive.get() &&
+            !runtimeReconfigureInFlight && snapshotState.phase in setOf("disconnected", "error")
+    }
 
     @Keep
     fun protonWarpSecret(
