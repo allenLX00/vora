@@ -21,8 +21,8 @@ pub const CDN_HOSTS: [&str; 5] = [
     "quantil.jsdelivr.net",
 ];
 pub const CDN_PATH: &str = "/gh/GeorgeXie2333/vpngate-list-mirror@latest/pool/latest.json";
-pub const RESPONSE_TIMEOUT: Duration = Duration::from_secs(15);
-pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+pub const RESPONSE_TIMEOUT: Duration = Duration::from_secs(20);
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
