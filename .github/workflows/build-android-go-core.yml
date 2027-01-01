@@ -1,0 +1,64 @@
+name: Build Android Go Core (gomobile AAR)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - feat/android-go-core
+
+permissions:
+  contents: read
+
+jobs:
+  build-go-aar:
+    name: Build vora_go_core.aar (arm64-v8a)
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: android-go-core
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go 1.24
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24.3"
+
+      - name: Install Android NDK 29 and Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Android SDK & NDK
+        run: |
+          set -euo pipefail
+          android_sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          test -n "$android_sdk"
+          "$android_sdk/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-36" \
+            "ndk;29.0.14206865"
+          echo "ANDROID_NDK_HOME=$android_sdk/ndk/29.0.14206865" >> "$GITHUB_ENV"
+
+      - name: Tidy Go dependencies and run unit tests
+        run: |
+          set -euo pipefail
+          go mod tidy
+          go test -v ./...
+
+      - name: Install gomobile and bind vora_go_core.aar (android/arm64)
+        run: |
+          set -euo pipefail
+          go install golang.org/x/mobile/cmd/gomobile@latest
+          go install golang.org/x/mobile/cmd/gobind@latest
+          go get golang.org/x/mobile/bind
+          gomobile init
+          gomobile bind -v -androidapi 26 -target=android/arm64 -ldflags="-s -w" -o vora_go_core.aar .
+          ls -lh vora_go_core.aar
+
+      - name: Upload vora_go_core.aar artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VORA-Android-GoCore-AAR
+          path: android-go-core/vora_go_core.aar
