@@ -98,14 +98,29 @@ func (t *activeTunnel) measureSustainedSpeed(ctx context.Context) (int64, string
 		},
 	}
 
-	// 1. Fetch Exit IP
+	// 1. Fetch Exit IP (try Cloudflare trace over direct IP first so even DNS hiccups can't block it, then ip.sb)
 	exitIP := ""
-	if req, err := http.NewRequestWithContext(pCtx, http.MethodGet, "https://api-ipv4.ip.sb/ip", nil); err == nil {
+	if req, err := http.NewRequestWithContext(pCtx, http.MethodGet, "https://1.1.1.1/cdn-cgi/trace", nil); err == nil {
 		if resp, err := client.Do(req); err == nil {
-			if body, err := io.ReadAll(io.LimitReader(resp.Body, 128)); err == nil {
-				exitIP = strings.TrimSpace(string(body))
+			if body, err := io.ReadAll(io.LimitReader(resp.Body, 4096)); err == nil {
+				for _, line := range strings.Split(string(body), "\n") {
+					if strings.HasPrefix(line, "ip=") {
+						exitIP = strings.TrimSpace(strings.TrimPrefix(line, "ip="))
+						break
+					}
+				}
 			}
 			_ = resp.Body.Close()
+		}
+	}
+	if exitIP == "" {
+		if req, err := http.NewRequestWithContext(pCtx, http.MethodGet, "https://api-ipv4.ip.sb/ip", nil); err == nil {
+			if resp, err := client.Do(req); err == nil {
+				if body, err := io.ReadAll(io.LimitReader(resp.Body, 128)); err == nil {
+					exitIP = strings.TrimSpace(string(body))
+				}
+				_ = resp.Body.Close()
+			}
 		}
 	}
 
@@ -270,7 +285,12 @@ func (t *activeTunnel) handleSOCKS5Client(client net.Conn) {
 	_, _ = client.Write([]byte{5, 0})
 
 	var req [4]byte
-	if _, err := io.ReadFull(client, req[:]); err != nil || req[0] != 5 || req[1] != 1 {
+	if _, err := io.ReadFull(client, req[:]); err != nil || req[0] != 5 {
+		_, _ = client.Write([]byte{5, 7, 0, 1, 0, 0, 0, 0, 0, 0})
+		return
+	}
+	cmd := req[1]
+	if cmd != 1 && cmd != 3 {
 		_, _ = client.Write([]byte{5, 7, 0, 1, 0, 0, 0, 0, 0, 0})
 		return
 	}
@@ -306,6 +326,10 @@ func (t *activeTunnel) handleSOCKS5Client(client net.Conn) {
 		return
 	}
 	port := int(binary.BigEndian.Uint16(pbuf[:]))
+	if cmd == 3 {
+		t.handleSOCKS5UDPAssociate(client)
+		return
+	}
 	dialCtx, cancel := context.WithTimeout(t.ctx, 15*time.Second)
 	upstream, err := t.dialTarget(dialCtx, host, port)
 	cancel()
@@ -316,6 +340,168 @@ func (t *activeTunnel) handleSOCKS5Client(client net.Conn) {
 	defer upstream.Close()
 	_, _ = client.Write([]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0})
 	t.relayBidirectional(client, upstream)
+}
+
+func (t *activeTunnel) handleSOCKS5UDPAssociate(tcpClient net.Conn) {
+	udpLn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		_, _ = tcpClient.Write([]byte{5, 1, 0, 1, 0, 0, 0, 0, 0, 0})
+		return
+	}
+	defer udpLn.Close()
+	uAddr := udpLn.LocalAddr().(*net.UDPAddr)
+	resp := []byte{5, 0, 0, 1, 127, 0, 0, 1, byte(uAddr.Port >> 8), byte(uAddr.Port)}
+	if _, err := tcpClient.Write(resp); err != nil {
+		return
+	}
+
+	// Close UDP relay when the controlling TCP association closes.
+	go func() {
+		var tmp [16]byte
+		for {
+			if _, err := tcpClient.Read(tmp[:]); err != nil {
+				_ = udpLn.Close()
+				return
+			}
+		}
+	}()
+
+	buf := make([]byte, 65535)
+	for {
+		n, clientAddr, err := udpLn.ReadFromUDP(buf)
+		if err != nil {
+			return
+		}
+		if n < 10 || buf[2] != 0 {
+			continue
+		}
+		atyp := buf[3]
+		var dstHost string
+		var hdrLen int
+		switch atyp {
+		case 1:
+			if n < 10 {
+				continue
+			}
+			dstHost = net.IP(buf[4:8]).String()
+			hdrLen = 10
+		case 3:
+			dLen := int(buf[4])
+			if n < 7+dLen {
+				continue
+			}
+			dstHost = string(buf[5 : 5+dLen])
+			hdrLen = 7 + dLen
+		case 4:
+			if n < 22 {
+				continue
+			}
+			dstHost = net.IP(buf[4:20]).String()
+			hdrLen = 22
+		default:
+			continue
+		}
+		dstPort := int(binary.BigEndian.Uint16(buf[hdrLen-2 : hdrLen]))
+		hdrCopy := make([]byte, hdrLen)
+		copy(hdrCopy, buf[:hdrLen])
+		payload := make([]byte, n-hdrLen)
+		copy(payload, buf[hdrLen:n])
+
+		go t.forwardSOCKS5UDPPacket(udpLn, clientAddr, hdrCopy, dstHost, dstPort, payload)
+	}
+}
+
+func (t *activeTunnel) forwardSOCKS5UDPPacket(
+	udpLn *net.UDPConn,
+	clientAddr *net.UDPAddr,
+	socksHdr []byte,
+	dstHost string,
+	dstPort int,
+	payload []byte,
+) {
+	ctx, cancel := context.WithTimeout(t.ctx, 5*time.Second)
+	defer cancel()
+
+	// Rewrite Android tun0 fake DNS (198.18.0.1 / fd00::1) or any port 53 DNS to 1.1.1.1:53.
+	if dstPort == 53 {
+		var dnsResp []byte
+		var err error
+		if t.cfg.ChainExit.enabled() {
+			// DNS-over-TCP through the chained HTTP/SOCKS5 exit (zero DNS leak!).
+			dnsResp, err = t.queryDNSOverTCP(ctx, "1.1.1.1", 53, payload)
+		} else {
+			dnsResp, err = t.queryUDPThroughWG(ctx, "1.1.1.1", 53, payload)
+			if err != nil {
+				dnsResp, err = t.queryDNSOverTCP(ctx, "1.1.1.1", 53, payload)
+			}
+		}
+		if err == nil && len(dnsResp) > 0 {
+			out := make([]byte, len(socksHdr)+len(dnsResp))
+			copy(out, socksHdr)
+			copy(out[len(socksHdr):], dnsResp)
+			_, _ = udpLn.WriteToUDP(out, clientAddr)
+			t.txBytes.Add(int64(len(payload)))
+			t.rxBytes.Add(int64(len(dnsResp)))
+		}
+		return
+	}
+
+	// Non-DNS UDP (QUIC/NTP/etc.): forward over WARP WireGuard netstack UDP.
+	resp, err := t.queryUDPThroughWG(ctx, dstHost, dstPort, payload)
+	if err == nil && len(resp) > 0 {
+		out := make([]byte, len(socksHdr)+len(resp))
+		copy(out, socksHdr)
+		copy(out[len(socksHdr):], resp)
+		_, _ = udpLn.WriteToUDP(out, clientAddr)
+		t.txBytes.Add(int64(len(payload)))
+		t.rxBytes.Add(int64(len(resp)))
+	}
+}
+
+func (t *activeTunnel) queryUDPThroughWG(ctx context.Context, host string, port int, payload []byte) ([]byte, error) {
+	conn, err := t.tnet.DialContext(ctx, "udp", net.JoinHostPort(host, strconv.Itoa(port)))
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(4 * time.Second))
+	if _, err := conn.Write(payload); err != nil {
+		return nil, err
+	}
+	var resp [4096]byte
+	n, err := conn.Read(resp[:])
+	if err != nil {
+		return nil, err
+	}
+	return resp[:n], nil
+}
+
+func (t *activeTunnel) queryDNSOverTCP(ctx context.Context, host string, port int, payload []byte) ([]byte, error) {
+	conn, err := t.dialTarget(ctx, host, port)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	msg := make([]byte, 2+len(payload))
+	binary.BigEndian.PutUint16(msg[:2], uint16(len(payload)))
+	copy(msg[2:], payload)
+	if _, err := conn.Write(msg); err != nil {
+		return nil, err
+	}
+	var lenBuf [2]byte
+	if _, err := io.ReadFull(conn, lenBuf[:]); err != nil {
+		return nil, err
+	}
+	rLen := int(binary.BigEndian.Uint16(lenBuf[:]))
+	if rLen <= 0 || rLen > 4096 {
+		return nil, fmt.Errorf("invalid dns tcp len %d", rLen)
+	}
+	out := make([]byte, rLen)
+	if _, err := io.ReadFull(conn, out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func (t *activeTunnel) relayBidirectional(a, b net.Conn) {

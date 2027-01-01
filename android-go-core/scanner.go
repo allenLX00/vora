@@ -49,17 +49,17 @@ func generateCandidateEndpoints(limit int) []string {
 		limit = 64
 	}
 	rng := mathrand.New(mathrand.NewSource(time.Now().UnixNano()))
-	// Always include known high-performance Singapore / Anycast anchors first.
+	// Always include known China-reachable Singapore / US WARP anchors first.
 	seeds := []string{
-		"162.159.192.1:2408",
-		"162.159.193.1:2408",
-		"162.159.195.1:2408",
-		"188.114.96.1:2408",
-		"188.114.97.1:2408",
 		"8.35.211.254:2408",
 		"8.39.125.116:2408",
 		"8.39.214.54:2408",
 		"8.39.204.13:2408",
+		"188.114.96.1:2408",
+		"188.114.97.1:2408",
+		"162.159.192.1:2408",
+		"162.159.193.1:2408",
+		"162.159.195.1:2408",
 	}
 	seen := make(map[string]struct{}, limit)
 	out := make([]string, 0, limit)
@@ -195,16 +195,15 @@ func buildWGHandshakeInitiation(acc *WarpAccount) ([]byte, uint32, error) {
 	senderIdx := binary.LittleEndian.Uint32(senderIdxBytes[:])
 
 	pkt := make([]byte, 148)
-	pkt[0] = 1 // MessageInitiationType
-	pkt[1] = acc.Reserved[0]
-	pkt[2] = acc.Reserved[1]
-	pkt[3] = acc.Reserved[2]
+	pkt[0] = 1 // MessageInitiationType (reserved bytes [1:4] MUST be zero during MAC1!)
 	binary.LittleEndian.PutUint32(pkt[4:8], senderIdx)
 	copy(pkt[8:40], ephPub)
 	copy(pkt[40:88], encStatic)
 	copy(pkt[88:116], encTimestamp)
 
 	// MAC1 = BLAKE2s-128(key = BLAKE2s-256("mac1----" || peerPub), pkt[0:116])
+	// Cloudflare WARP zeros pkt[1:4] before verifying MAC1, so MAC1 MUST be
+	// calculated with zeroed reserved bytes, and reserved stamped AFTERWARD.
 	mac1KeyH, _ := blake2s.New256(nil)
 	mac1KeyH.Write([]byte("mac1----"))
 	mac1KeyH.Write(peerPubBytes)
@@ -212,6 +211,10 @@ func buildWGHandshakeInitiation(acc *WarpAccount) ([]byte, uint32, error) {
 	mac1H, _ := blake2s.New128(mac1Key)
 	mac1H.Write(pkt[0:116])
 	copy(pkt[116:132], mac1H.Sum(nil))
+	// Stamp Cloudflare WARP 3-byte client_id reserved header AFTER MAC1.
+	pkt[1] = acc.Reserved[0]
+	pkt[2] = acc.Reserved[1]
+	pkt[3] = acc.Reserved[2]
 	// MAC2 stays zeroed (no cookie required on first initiation)
 
 	return pkt, senderIdx, nil
@@ -224,7 +227,7 @@ func probeEndpointWGHandshake(ctx context.Context, protector SocketProtector, ac
 	if err != nil {
 		return 0, err
 	}
-	pCtx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
+	pCtx, cancel := context.WithTimeout(ctx, 1800*time.Millisecond)
 	defer cancel()
 
 	conn, err := dialProtectedUDP(pCtx, protector, endpoint)
@@ -232,7 +235,7 @@ func probeEndpointWGHandshake(ctx context.Context, protector SocketProtector, ac
 		return 0, err
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(1100 * time.Millisecond))
+	_ = conn.SetDeadline(time.Now().Add(1700 * time.Millisecond))
 
 	t0 := time.Now()
 	if _, err := conn.Write(pkt); err != nil {

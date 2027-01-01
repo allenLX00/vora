@@ -106,12 +106,19 @@ func (b *warpProtectedBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 		return conn.ErrWrongEndpointType
 	}
 	for _, buf := range bufs {
-		if len(buf) >= 4 && (buf[0] >= 1 && buf[0] <= 4) {
+		stamped := len(buf) >= 4 && (buf[0] >= 1 && buf[0] <= 4)
+		if stamped {
 			buf[1] = b.reserved[0]
 			buf[2] = b.reserved[1]
 			buf[3] = b.reserved[2]
 		}
-		if _, err := sock.WriteToUDPAddrPort(buf, wep.addr); err != nil {
+		_, err := sock.WriteToUDPAddrPort(buf, wep.addr)
+		if stamped {
+			buf[1] = 0
+			buf[2] = 0
+			buf[3] = 0
+		}
+		if err != nil {
 			return err
 		}
 	}

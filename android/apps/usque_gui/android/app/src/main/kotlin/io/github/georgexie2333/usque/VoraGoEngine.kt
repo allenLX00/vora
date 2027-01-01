@@ -56,7 +56,9 @@ internal object VoraGoEngine {
     ): Int {
         if (!libraryLoaded) return NativeEngine.ERROR_NOT_LINKED
         val cfg = buildTunnelConfig(profileJson, configDir)
+        android.util.Log.i("VoraGoCore", "start tunFd=$tunFd cfg=${cfg.optString("mtu")} chain=${cfg.has("chain_exit")}")
         val raw = nativeStartTunnel(tunFd, cfg.toString(), configDir.absolutePath, vpnService)
+        android.util.Log.i("VoraGoCore", "start result=$raw")
         return try {
             val st = JSONObject(raw)
             if (st.optString("state") == "connected") {
@@ -141,7 +143,7 @@ internal object VoraGoEngine {
         configDir: File,
     ): JSONObject {
         val cfg = JSONObject()
-        cfg.put("mtu", 1400)
+        cfg.put("mtu", 1280)
         cfg.put("http_port", 8080)
         cfg.put("socks_port", 1080)
         cfg.put("speed_probe", true)

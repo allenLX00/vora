@@ -62,13 +62,18 @@ func StartTunnel(tunFd int, configJSON string, configDir string, protector Socke
 			candidates = scanWarpEndpointsConcurrent(ctx, configDir, protector, acc, 48)
 		}
 		if len(candidates) == 0 {
-			candidates = []EndpointResult{{Endpoint: "162.159.192.1:2408", RTTMs: 0}}
+			candidates = []EndpointResult{
+				{Endpoint: "8.35.211.254:2408", RTTMs: 0},
+				{Endpoint: "8.39.125.116:2408", RTTMs: 0},
+				{Endpoint: "8.39.214.54:2408", RTTMs: 0},
+				{Endpoint: "8.39.204.13:2408", RTTMs: 0},
+			}
 		}
 	}
 
-	// Try up to top 3 fastest-RTT candidates and verify real exit IP + 512 KiB throughput
+	// Try up to top 5 fastest-RTT candidates and verify real exit IP + 512 KiB throughput
 	// (matching Windows custom_exit_speed.go).
-	maxTry := 3
+	maxTry := 5
 	if len(candidates) < maxTry {
 		maxTry = len(candidates)
 	}
@@ -100,6 +105,11 @@ func StartTunnel(tunFd int, configJSON string, configDir string, protector Socke
 		if exitIP != "" {
 			cand.exitIP.Store(exitIP)
 		}
+		// Only accept candidates that actually passed real data-plane verification!
+		if exitIP == "" && bps <= 0 {
+			cand.dev.Close()
+			continue
+		}
 		if bps > bestBps {
 			if best != nil {
 				best.dev.Close()
@@ -120,7 +130,7 @@ func StartTunnel(tunFd int, configJSON string, configDir string, protector Socke
 
 	if best == nil {
 		cancel()
-		return marshalErr(fmt.Errorf("all WARP WireGuard endpoints failed"))
+		return marshalErr(fmt.Errorf("all %d WARP WireGuard candidates failed data-plane check", maxTry))
 	}
 
 	_ = best.startLocalProxies()
