@@ -1,0 +1,224 @@
+name: Build VORA (Windows / macOS / Android)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+env:
+  APP_VERSION: "4.6.19"
+  GO_VERSION: "1.26.3"
+  MIHOMO_VERSION: "v1.19.34"
+
+jobs:
+  build-windows:
+    name: VORA Windows (amd64)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: windows
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Go ${{ env.GO_VERSION }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $url = "https://go.dev/dl/go${env:GO_VERSION}.windows-amd64.zip"
+          $zip = Join-Path $env:RUNNER_TEMP "go.zip"
+          $dst = Join-Path $env:RUNNER_TEMP "go-sdk"
+          curl.exe -fL --retry 3 $url -o $zip
+          Expand-Archive -Path $zip -DestinationPath $dst -Force
+          Remove-Item $zip -Force
+          $goBin = Join-Path $dst "go\bin"
+          Add-Content -Path $env:GITHUB_PATH -Value $goBin
+          & (Join-Path $goBin "go.exe") version
+
+      - name: Run Windows Go unit tests
+        run: |
+          $ErrorActionPreference = 'Stop'
+          go test ./...
+          if ($LASTEXITCODE -ne 0) { throw "Windows Go tests failed" }
+          Remove-Item -ErrorAction SilentlyContinue psiphon-test-config.yaml, routing-*-test.yaml
+
+      - name: Embed Windows manifest and VORA icon
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $goPathBin = Join-Path (go env GOPATH) "bin"
+          go install github.com/akavel/rsrc@latest
+          $rsrc = Join-Path $goPathBin "rsrc.exe"
+          & $rsrc -manifest app.manifest -ico logo.ico -arch amd64 -o rsrc_windows_amd64.syso
+
+      - name: Build VORA Windows x64 GUI binary
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:GOOS = "windows"
+          $env:GOARCH = "amd64"
+          $env:CGO_ENABLED = "0"
+          $ver = $env:APP_VERSION
+          if ("${{ github.ref }}" -like "refs/tags/v*") { $ver = "${{ github.ref_name }}".TrimStart("v") }
+          $stamp = (Get-Date).ToUniversalTime().ToString("yyyyMMddHHmmss")
+          New-Item -ItemType Directory -Force -Path "dist\stage-lite\VORA", "dist\stage-portable\VORA\core", "dist\stage-portable\VORA\licenses" | Out-Null
+          $ldflags = "-s -w -H windowsgui -X main.version=$ver -X main.windowsGUIBuild=1 -X main.buildStamp=$stamp -X github.com/xhwarp/warp-client/internal/core.BundledCoreVersion=$($env:MIHOMO_VERSION.TrimStart('v'))"
+          go build -mod=readonly -trimpath -ldflags $ldflags -o "dist\stage-lite\VORA\vora.exe" .
+          Copy-Item "dist\stage-lite\VORA\vora.exe" "dist\stage-portable\VORA\vora.exe"
+          if (Test-Path "THIRD_PARTY_NOTICES.md") {
+            Copy-Item "THIRD_PARTY_NOTICES.md" "dist\stage-lite\VORA\THIRD_PARTY_NOTICES.md"
+            Copy-Item "THIRD_PARTY_NOTICES.md" "dist\stage-portable\VORA\THIRD_PARTY_NOTICES.md"
+          }
+          if (Test-Path "third_party\GPL-3.0.txt") {
+            Copy-Item "third_party\GPL-3.0.txt" "dist\stage-portable\VORA\licenses\GPL-3.0.txt"
+          }
+
+          $mZip = Join-Path $env:RUNNER_TEMP "mihomo.zip"
+          $mDir = Join-Path $env:RUNNER_TEMP "mihomo-extract"
+          curl.exe -fL --retry 3 "https://github.com/MetaCubeX/mihomo/releases/download/${env:MIHOMO_VERSION}/mihomo-windows-amd64-${env:MIHOMO_VERSION}.zip" -o $mZip
+          Expand-Archive -Path $mZip -DestinationPath $mDir -Force
+          $mExe = Get-ChildItem -Path $mDir -Filter "mihomo*.exe" -Recurse | Select-Object -First 1
+          Copy-Item $mExe.FullName "dist\stage-portable\VORA\core\mihomo.exe"
+
+          Compress-Archive -Path "dist\stage-lite\VORA" -DestinationPath "dist\VORA-v${ver}-windows-amd64-lite.zip" -Force
+          Compress-Archive -Path "dist\stage-portable\VORA" -DestinationPath "dist\VORA-v${ver}-windows-amd64-portable.zip" -Force
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: VORA-Windows-amd64
+          path: |
+            windows/dist/VORA-v*-windows-amd64-lite.zip
+            windows/dist/VORA-v*-windows-amd64-portable.zip
+
+  build-macos:
+    name: VORA macOS (Native)
+    runs-on: macos-15
+    defaults:
+      run:
+        working-directory: macos
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Go ${{ env.GO_VERSION }}
+        run: |
+          ARCH=$(uname -m)
+          if [ "$ARCH" = "arm64" ]; then GO_ARCH="arm64"; else GO_ARCH="amd64"; fi
+          curl -fL --retry 3 "https://go.dev/dl/go${GO_VERSION}.darwin-${GO_ARCH}.tar.gz" -o /tmp/go.tar.gz
+          mkdir -p "$HOME/go126"
+          tar -C "$HOME/go126" -xzf /tmp/go.tar.gz
+          rm -f /tmp/go.tar.gz
+          echo "$HOME/go126/go/bin" >> "$GITHUB_PATH"
+
+      - name: Run macOS Go unit tests
+        run: |
+          go test ./...
+          rm -f psiphon-test-config.yaml routing-*-test.yaml
+
+      - name: Build macOS Native release
+        env:
+          XEHN_RELEASE_REPO: ${{ github.repository }}
+        run: bash scripts/build-macos-native.sh
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: VORA-macOS-Native
+          path: |
+            macos/dist/*.zip
+            macos/dist/SHA256SUMS*.txt
+
+  build-android:
+    name: VORA Android (arm64-v8a)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    defaults:
+      run:
+        working-directory: android
+    env:
+      CARGO_TERM_COLOR: always
+      CMAKE_GENERATOR: Ninja
+      FLUTTER_COMMIT: 84fc5cbb223bc12f83d65b647ff8a56caf779ffd
+      FLUTTER_VERSION: 3.44.7
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Flutter ${{ env.FLUTTER_VERSION }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/flutter"
+          git -C "$RUNNER_TEMP/flutter" init
+          git -C "$RUNNER_TEMP/flutter" remote add origin https://github.com/flutter/flutter.git
+          git -C "$RUNNER_TEMP/flutter" fetch --depth 1 origin "refs/tags/$FLUTTER_VERSION:refs/tags/$FLUTTER_VERSION"
+          git -C "$RUNNER_TEMP/flutter" checkout --detach "refs/tags/$FLUTTER_VERSION"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+
+      - name: Install Rust and Android NDK
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.97.1 --profile minimal --component clippy
+          rustup default 1.97.1
+          rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+          android_sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          "$android_sdk/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-36" \
+            "build-tools;36.0.0" \
+            "ndk;29.0.14206865" \
+            "cmake;3.22.1"
+
+      - name: Run Rust HTTP/L4 regression tests
+        run: cargo test -p usque-transport proxy_exit::tests l4::contracts
+
+      - name: Clippy Android Rust (arm64-v8a)
+        shell: pwsh
+        run: ./tool/build_android_rust.ps1 -AbiFilter arm64-v8a -CargoAction clippy
+
+      - name: Resolve Flutter packages
+        working-directory: android/apps/usque_gui
+        run: flutter --suppress-analytics pub get --enforce-lockfile
+
+      - name: Create build-only signing keystore
+        env:
+          STORE_PASSWORD: vora-ci-signing-password
+        run: |
+          keytool -genkeypair \
+            -keystore "$RUNNER_TEMP/vora-ci.jks" \
+            -storepass "$STORE_PASSWORD" \
+            -keypass "$STORE_PASSWORD" \
+            -alias vora-ci \
+            -keyalg RSA \
+            -keysize 3072 \
+            -validity 365 \
+            -dname "CN=VORA CI Build, O=VORA, C=XX"
+
+      - name: Build VORA Android Release APK (arm64-v8a)
+        working-directory: android/apps/usque_gui
+        env:
+          USQUE_ANDROID_ABI: arm64-v8a
+          USQUE_ANDROID_KEYSTORE: ${{ runner.temp }}/vora-ci.jks
+          USQUE_ANDROID_STORE_PASSWORD: vora-ci-signing-password
+          USQUE_ANDROID_KEY_ALIAS: vora-ci
+          USQUE_ANDROID_KEY_PASSWORD: vora-ci-signing-password
+        run: |
+          flutter --suppress-analytics build apk \
+            --release \
+            --target-platform android-arm64 \
+            --no-pub
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VORA-Android-arm64-v8a
+          path: android/apps/usque_gui/build/app/outputs/flutter-apk/app-release.apk

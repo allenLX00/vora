@@ -1,0 +1,78 @@
+# ============================================================
+#  XEHN Windows — .gitignore
+#  说明：本仓库已跟踪的文件（源码、docs/、third_party/walk/、assets/、
+#  logo.ico、control.json）全部是构建必需或有意发布的产物，
+#  因此这里只忽略「本机运行态 / 构建产物 / 凭据 / 编辑器垃圾」，
+#  不移除任何已跟踪文件。
+# ============================================================
+
+# ---------- 构建产物 ----------
+# pack.ps1 / build-lite.ps1 / GitHub Actions 都在 dist\ 下出包
+/dist/
+/dist-*/
+*.exe
+*.dll
+# 例外：go-webview2 用 go:embed 把 WebView2Loader.dll 编进二进制，必须入库
+!third_party/go-webview2/webviewloader/sdk/x64/WebView2Loader.dll
+!third_party/go-webview2/webviewloader/sdk/x86/WebView2Loader.dll
+!third_party/go-webview2/webviewloader/sdk/arm64/WebView2Loader.dll
+*.pdb
+*.syso
+rsrc_windows_amd64.syso
+# 根目录的 core\ 是放 mihomo.exe / psiphon.exe 的暂存位，
+# 注意必须写成 /core/ —— 写成 core/ 会连 internal/core/ 一起忽略掉
+/core/
+# 打包产物
+*.zip
+*.7z
+*.msi
+
+# ---------- 本机运行态（appDir = %AppData%\xehn 或 $WARP_CLIENT_HOME）----------
+# 这些文件在开发机上是真实状态，绝不能进仓库
+settings.json
+state.json
+control-state.json
+xehn.log
+core.log
+*.log
+# 调试点击日志（写到 %TEMP%）
+xh-click-debug.log
+
+# ---------- 凭据 / 账号（重点）----------
+# WARP 账号文件含私钥与 token，pack.ps1 里专门有检查防止它被打进 exe
+warpscout-account.json
+# Psiphon 官方凭据（SponsorId / PropagationChannelId）
+client.config
+psiphon.config
+# 订阅链接缓存等可能含个人节点信息
+sub*.cache.json
+
+# ---------- 测试临时产物 ----------
+# GitHub Actions 的测试步骤会显式清理这两个
+psiphon-test-config.yaml
+routing-*-test.yaml
+*.test
+coverage.out
+coverage.html
+
+# ---------- Go ----------
+# third_party/walk 是 go.mod 里 replace 指向的本地补丁版，必须保留，不要忽略
+vendor/
+go.work
+go.work.sum
+
+# ---------- 编辑器 / IDE ----------
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# ---------- 操作系统 ----------
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# ---------- 备份目录 ----------
+_backup_*/
+_backup/
