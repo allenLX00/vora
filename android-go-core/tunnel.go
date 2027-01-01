@@ -424,17 +424,12 @@ func (t *activeTunnel) forwardSOCKS5UDPPacket(
 	defer cancel()
 
 	// Rewrite Android tun0 fake DNS (198.18.0.1 / fd00::1) or any port 53 DNS to 1.1.1.1:53.
+	// Always query 1.1.1.1:53 over WARP WireGuard UDP first (encrypted inside WARP,
+	// never blocked by residential HTTP proxies that forbid CONNECT *:53), falling back to TCP.
 	if dstPort == 53 {
-		var dnsResp []byte
-		var err error
-		if t.cfg.ChainExit.enabled() {
-			// DNS-over-TCP through the chained HTTP/SOCKS5 exit (zero DNS leak!).
+		dnsResp, err := t.queryUDPThroughWG(ctx, "1.1.1.1", 53, payload)
+		if err != nil {
 			dnsResp, err = t.queryDNSOverTCP(ctx, "1.1.1.1", 53, payload)
-		} else {
-			dnsResp, err = t.queryUDPThroughWG(ctx, "1.1.1.1", 53, payload)
-			if err != nil {
-				dnsResp, err = t.queryDNSOverTCP(ctx, "1.1.1.1", 53, payload)
-			}
 		}
 		if err == nil && len(dnsResp) > 0 {
 			out := make([]byte, len(socksHdr)+len(dnsResp))
