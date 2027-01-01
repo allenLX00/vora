@@ -530,7 +530,8 @@ func (t *activeTunnel) relayBidirectional(a, b net.Conn) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		n, _ := io.Copy(b, a)
+		buf := make([]byte, 64*1024)
+		n, _ := io.CopyBuffer(b, a, buf)
 		t.txBytes.Add(n)
 		if tc, ok := b.(interface{ CloseWrite() error }); ok {
 			_ = tc.CloseWrite()
@@ -538,7 +539,8 @@ func (t *activeTunnel) relayBidirectional(a, b net.Conn) {
 	}()
 	go func() {
 		defer wg.Done()
-		n, _ := io.Copy(a, b)
+		buf := make([]byte, 64*1024)
+		n, _ := io.CopyBuffer(a, b, buf)
 		t.rxBytes.Add(n)
 		if tc, ok := a.(interface{ CloseWrite() error }); ok {
 			_ = tc.CloseWrite()

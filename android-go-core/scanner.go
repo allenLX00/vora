@@ -29,39 +29,40 @@ type EndpointResult struct {
 }
 
 const (
-	endpointCacheFile = "vora_wg_endpoints_cache.json"
+	endpointCacheFile = "vora_wg_endpoints_v2.json"
 	endpointCacheTTL  = 6 * time.Hour
 )
 
-// Windows v4.6.19 WARP WireGuard preferred prefixes & primary UDP ports.
+// Exact 14 Windows v4.6.19 pools.go WARP WireGuard /24 prefixes (including all
+// low-latency Asia/Singapore 8.6.112 / 8.34.70 / 8.34.146 / 8.35.211 / 8.39.125 / 8.47.69 ranges).
 var (
 	warpV4Prefixes = []string{
-		"162.159.192", "162.159.193", "162.159.195",
+		"8.6.112", "8.34.70", "8.34.146", "8.35.211",
+		"8.39.125", "8.39.204", "8.39.214", "8.47.69",
+		"162.159.192", "162.159.195",
 		"188.114.96", "188.114.97", "188.114.98", "188.114.99",
-		"8.35.211", "8.39.125", "8.39.204", "8.39.214",
 	}
-	warpPrimaryPorts = []int{2408, 500, 1701, 4500}
+	warpPrimaryPorts = []int{2408, 2408, 2408, 500, 4500}
 )
 
-// generateCandidateEndpoints samples candidate IP:Port pairs across all WARP prefixes.
+// generateCandidateEndpoints samples candidate IP:Port pairs evenly across all 14 Windows WARP /24 subnets.
 func generateCandidateEndpoints(limit int) []string {
 	if limit <= 0 {
-		limit = 64
+		limit = 112
 	}
 	rng := mathrand.New(mathrand.NewSource(time.Now().UnixNano()))
 	// Always include known China-reachable Singapore / Asia / US WARP anchors first.
 	seeds := []string{
 		"8.35.211.254:2408",
-		"8.35.211.254:500",
 		"8.39.125.116:2408",
-		"8.39.125.116:500",
 		"8.39.214.54:2408",
 		"8.39.204.13:2408",
-		"8.39.204.197:500",
-		"188.114.96.1:2408",
-		"188.114.97.1:2408",
-		"188.114.98.1:2408",
-		"188.114.99.1:2408",
+		"8.35.211.1:2408",
+		"8.39.125.1:2408",
+		"8.34.70.1:2408",
+		"8.34.146.1:2408",
+		"8.6.112.1:2408",
+		"8.47.69.1:2408",
 	}
 	seen := make(map[string]struct{}, limit)
 	out := make([]string, 0, limit)
@@ -69,16 +70,25 @@ func generateCandidateEndpoints(limit int) []string {
 		seen[s] = struct{}{}
 		out = append(out, s)
 	}
-	for len(out) < limit {
-		prefix := warpV4Prefixes[rng.Intn(len(warpV4Prefixes))]
-		host := 1 + rng.Intn(254)
-		port := warpPrimaryPorts[rng.Intn(len(warpPrimaryPorts))]
-		ep := fmt.Sprintf("%s.%d:%d", prefix, host, port)
-		if _, ok := seen[ep]; ok {
-			continue
+	// Sample evenly across all 14 /24 prefixes (preferring port 2408) so low-latency
+	// Asia/Singapore subnets are always thoroughly covered.
+	perPrefix := (limit - len(out) + len(warpV4Prefixes) - 1) / len(warpV4Prefixes)
+	if perPrefix < 4 {
+		perPrefix = 4
+	}
+	for _, prefix := range warpV4Prefixes {
+		added := 0
+		for attempts := 0; attempts < perPrefix*3 && added < perPrefix && len(out) < limit; attempts++ {
+			host := 1 + rng.Intn(254)
+			port := warpPrimaryPorts[rng.Intn(len(warpPrimaryPorts))]
+			ep := fmt.Sprintf("%s.%d:%d", prefix, host, port)
+			if _, ok := seen[ep]; ok {
+				continue
+			}
+			seen[ep] = struct{}{}
+			out = append(out, ep)
+			added++
 		}
-		seen[ep] = struct{}{}
-		out = append(out, ep)
 	}
 	return out
 }
@@ -266,12 +276,12 @@ func probeEndpointWGHandshake(ctx context.Context, protector SocketProtector, ac
 // scanWarpEndpointsConcurrent scans up to maxCandidates WARP WireGuard endpoints
 // with 32-way protected UDP concurrency and returns results sorted by lowest real RTT.
 func scanWarpEndpointsConcurrent(ctx context.Context, configDir string, protector SocketProtector, acc *WarpAccount, maxCandidates int) []EndpointResult {
-	scanCtx, scanCancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	scanCtx, scanCancel := context.WithTimeout(ctx, 2000*time.Millisecond)
 	defer scanCancel()
 	candidates := generateCandidateEndpoints(maxCandidates)
-	workers := len(candidates)
-	if workers > 48 {
-		workers = 48
+	workers := 64
+	if len(candidates) < workers {
+		workers = len(candidates)
 	}
 	jobs := make(chan string, len(candidates))
 	for _, ep := range candidates {

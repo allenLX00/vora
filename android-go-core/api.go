@@ -52,14 +52,15 @@ func StartTunnel(tunFd int, configJSON string, configDir string, protector Socke
 		return marshalErr(err)
 	}
 
-	// Pick endpoint: explicit > fresh cache > live real-WG handshake scan.
+	// Pick endpoint: explicit > fresh cache > live 112-way Windows-parity real-WG handshake scan.
 	var candidates []EndpointResult
 	if cfg.Endpoint != "" {
 		candidates = []EndpointResult{{Endpoint: cfg.Endpoint, RTTMs: 0}}
 	} else {
 		candidates = loadEndpointCache(configDir)
-		if len(candidates) == 0 {
-			candidates = scanWarpEndpointsConcurrent(ctx, configDir, protector, acc, 48)
+		// Discard slow cached endpoints (> 250ms) and rescan for fast Asia/Singapore nodes.
+		if len(candidates) == 0 || candidates[0].RTTMs > 250 {
+			candidates = scanWarpEndpointsConcurrent(ctx, configDir, protector, acc, 112)
 		}
 		if len(candidates) == 0 {
 			candidates = []EndpointResult{
