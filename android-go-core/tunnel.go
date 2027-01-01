@@ -105,10 +105,18 @@ func (t *activeTunnel) measureSustainedSpeed(ctx context.Context) (int64, string
 		},
 	}
 
-	// 1. Fetch Exit IP via direct IP trace (zero DNS overhead)
+	// 1. Fetch Exit IP:
+	// - Direct WARP: hit https://1.1.1.1/cdn-cgi/trace (zero DNS overhead).
+	// - Chained HTTP/SOCKS5 exit: hit https://www.cloudflare.com/cdn-cgi/trace (domain name!
+	//   Many residential HTTP proxies reject raw-IP CONNECT 1.1.1.1:443), with api-ipv4.ip.sb fallback.
 	exitIP := ""
+	probeURL := "https://1.1.1.1/cdn-cgi/trace"
+	if t.cfg.ChainExit.enabled() {
+		probeURL = "https://www.cloudflare.com/cdn-cgi/trace"
+	}
 	ipCtx, ipCancel := context.WithTimeout(pCtx, ipBudget)
-	if req, err := http.NewRequestWithContext(ipCtx, http.MethodGet, "https://1.1.1.1/cdn-cgi/trace", nil); err == nil {
+	if req, err := http.NewRequestWithContext(ipCtx, http.MethodGet, probeURL, nil); err == nil {
+		req.Header.Set("User-Agent", "curl/8.0")
 		if resp, err := client.Do(req); err == nil {
 			if body, err := io.ReadAll(io.LimitReader(resp.Body, 4096)); err == nil {
 				for _, line := range strings.Split(string(body), "\n") {
@@ -119,6 +127,17 @@ func (t *activeTunnel) measureSustainedSpeed(ctx context.Context) (int64, string
 				}
 			}
 			_ = resp.Body.Close()
+		}
+	}
+	if exitIP == "" && t.cfg.ChainExit.enabled() {
+		if req, err := http.NewRequestWithContext(ipCtx, http.MethodGet, "https://api-ipv4.ip.sb/ip", nil); err == nil {
+			req.Header.Set("User-Agent", "curl/8.0")
+			if resp, err := client.Do(req); err == nil {
+				if body, err := io.ReadAll(io.LimitReader(resp.Body, 128)); err == nil {
+					exitIP = strings.TrimSpace(string(body))
+				}
+				_ = resp.Body.Close()
+			}
 		}
 	}
 	ipCancel()
