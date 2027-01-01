@@ -219,3 +219,50 @@ jobs:
         with:
           name: VORA-Android-arm64-v8a
           path: android/apps/usque_gui/build/app/outputs/flutter-apk/app-release.apk
+
+  publish-release:
+    name: Publish GitHub Release (Windows + macOS + Android)
+    needs: [build-windows, build-macos, build-android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+
+      - name: Stage release assets and checksums
+        run: |
+          set -euo pipefail
+          mkdir -p dist-release
+          cp release-artifacts/VORA-Windows-amd64/*.zip dist-release/
+          cp release-artifacts/VORA-macOS-Native/*.zip dist-release/
+          cp release-artifacts/VORA-Android-arm64-v8a/app-release.apk "dist-release/VORA-v${APP_VERSION}-android-arm64-v8a.apk"
+          (cd dist-release && sha256sum * > SHA256SUMS.txt)
+          ls -lh dist-release/
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            TAG="${{ github.ref_name }}"
+          else
+            TAG="v${APP_VERSION}-vora"
+          fi
+          TITLE="VORA ${TAG} (Windows / macOS / Android)"
+          NOTES="### VORA ${TAG} 三端统一发行版
+          - **全新品牌与低眩光护眼配色**：VORA 曜石翡翠（Obsidian Slate & Calm Emerald），翡翠 Squircle \`V\` 标，默认跟随系统明暗主题
+          - **Windows (amd64)**：Lite & Portable 双包，内嵌 VORA 图标与蓝→绿两跳世界地图
+          - **macOS (Native)**：原生 Swift 菜单栏 18×18 图标 + 曜石翡翠 WebUI 两跳世界地图
+          - **Android (arm64-v8a)**：VORA 曜石翡翠主题 + Adaptive Icon + HTTP 链式出口 \`CONNECT\` 兼容修复（\`proxy_exit.rs\`）+ 64 位 L4 流窗口调优"
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist-release/* --clobber --repo "${{ github.repository }}"
+          else
+            gh release create "$TAG" dist-release/* \
+              --repo "${{ github.repository }}" \
+              --title "$TITLE" \
+              --notes "$NOTES"
+          fi
