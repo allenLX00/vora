@@ -4,10 +4,10 @@
 import 'models/app_models.dart';
 
 enum XehnMobileMode {
-  automatic('自动优选', 'MASQUE · HTTP/3 / HTTP/2'),
+  automatic('自动优选', 'WireGuard (Go 端点优选) · MASQUE'),
   masqueH3('MASQUE H3', 'QUIC · UDP'),
   masqueH2('MASQUE H2', 'TLS · TCP'),
-  wireGuard('WireGuard', '需独立 WARP WireGuard 基础隧道'),
+  wireGuard('WireGuard', 'Go WARP WireGuard 端点优选'),
   amneziaWg('AWG', '需 AmneziaWG 基础隧道'),
   gool('GOOL', '需嵌套 WireGuard 隧道');
 

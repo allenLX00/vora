@@ -1,9 +1,8 @@
 package io.github.georgexie2333.usque
 
 import android.content.Context
+import android.net.VpnService
 import org.json.JSONObject
-import voracore.SocketProtector
-import voracore.Voracore
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -11,6 +10,14 @@ internal object VoraGoEngine {
     private const val FLUTTER_PREFS = "FlutterSharedPreferences"
     private const val KEY_GO_WG_ENABLED = "flutter.vora_go_wg_enabled"
     private val active = AtomicBoolean(false)
+
+    private val libraryLoaded: Boolean =
+        try {
+            System.loadLibrary("voracore")
+            true
+        } catch (_: UnsatisfiedLinkError) {
+            false
+        }
 
     fun isActive(): Boolean = active.get()
 
@@ -23,6 +30,7 @@ internal object VoraGoEngine {
         context: Context,
         profileJson: String,
     ): Boolean {
+        if (!libraryLoaded) return false
         val prefs = context.getSharedPreferences(FLUTTER_PREFS, Context.MODE_PRIVATE)
         val enabled = prefs.getBoolean(KEY_GO_WG_ENABLED, true)
         if (!enabled) return false
@@ -46,12 +54,9 @@ internal object VoraGoEngine {
         configDir: File,
         vpnService: UsqueVpnService,
     ): Int {
+        if (!libraryLoaded) return NativeEngine.ERROR_NOT_LINKED
         val cfg = buildTunnelConfig(profileJson, configDir)
-        val protector =
-            SocketProtector { fd ->
-                vpnService.protect(fd.toInt())
-            }
-        val raw = Voracore.startTunnel(tunFd.toLong(), cfg.toString(), configDir.absolutePath, protector)
+        val raw = nativeStartTunnel(tunFd, cfg.toString(), configDir.absolutePath, vpnService)
         return try {
             val st = JSONObject(raw)
             if (st.optString("state") == "connected") {
@@ -59,29 +64,41 @@ internal object VoraGoEngine {
                 NativeEngine.OK
             } else {
                 active.set(false)
-                -1
+                NativeEngine.ERROR_TRANSPORT_FAILURE
             }
         } catch (_: Exception) {
             active.set(false)
-            -1
+            NativeEngine.ERROR_TRANSPORT_FAILURE
         }
     }
 
     fun stop(): Boolean {
         if (!active.getAndSet(false)) return true
+        if (!libraryLoaded) return true
         return try {
-            Voracore.stopTunnel()
+            nativeStopTunnel()
             true
         } catch (_: Exception) {
             false
         }
     }
 
+    fun scanWarpEndpoints(
+        configDir: File,
+        vpnService: UsqueVpnService,
+        maxCandidates: Int = 48,
+    ): String {
+        if (!libraryLoaded) return """{"endpoints":[],"count":0,"error":"libvoracore not loaded"}"""
+        return runCatching {
+            nativeScanWarpEndpoints(configDir.absolutePath, vpnService, maxCandidates)
+        }.getOrDefault("""{"endpoints":[],"count":0}""")
+    }
+
     fun snapshotJson(): String {
         val raw =
-            try {
-                Voracore.getStatusJSON()
-            } catch (_: Exception) {
+            if (libraryLoaded) {
+                runCatching { nativeGetStatusJson() }.getOrDefault("""{"state":"disconnected"}""")
+            } else {
                 """{"state":"disconnected"}"""
             }
         val st = runCatching { JSONObject(raw) }.getOrElse { JSONObject() }
@@ -171,4 +188,25 @@ internal object VoraGoEngine {
             plaintext.fill(0)
         }
     }
+
+    @JvmStatic
+    private external fun nativeStartTunnel(
+        tunFd: Int,
+        configJson: String,
+        configDir: String,
+        vpnService: VpnService,
+    ): String
+
+    @JvmStatic
+    private external fun nativeStopTunnel()
+
+    @JvmStatic
+    private external fun nativeGetStatusJson(): String
+
+    @JvmStatic
+    private external fun nativeScanWarpEndpoints(
+        configDir: String,
+        vpnService: VpnService,
+        maxCandidates: Int,
+    ): String
 }

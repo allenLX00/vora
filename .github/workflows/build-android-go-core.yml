@@ -61,20 +61,21 @@ jobs:
             "cmake;3.22.1"
           echo "ANDROID_NDK_HOME=$android_sdk/ndk/29.0.14206865" >> "$GITHUB_ENV"
 
-      - name: Test and compile vora_go_core.aar (gomobile android/arm64)
+      - name: Test and compile libvoracore.so (Go c-shared JNI android/arm64)
         working-directory: android-go-core
         run: |
           set -euo pipefail
           go mod tidy
-          go test -v ./...
-          go install golang.org/x/mobile/cmd/gomobile@latest
-          go install golang.org/x/mobile/cmd/gobind@latest
-          go get golang.org/x/mobile/bind
-          gomobile init
-          mkdir -p ../android/apps/usque_gui/android/app/libs
-          gomobile bind -v -androidapi 26 -target=android/arm64 -ldflags="-s -w" \
-            -o ../android/apps/usque_gui/android/app/libs/vora_go_core.aar .
-          ls -lh ../android/apps/usque_gui/android/app/libs/vora_go_core.aar
+          go test -v .
+          OUT_DIR="../android/apps/usque_gui/android/app/src/main/jniLibs/arm64-v8a"
+          mkdir -p "$OUT_DIR"
+          NDK_CC="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
+          GOOS=android GOARCH=arm64 CGO_ENABLED=1 CC="$NDK_CC" \
+            go build -buildmode=c-shared -ldflags="-s -w" \
+            -o "${OUT_DIR}/libvoracore.so" ./cmd/jni
+          rm -f "${OUT_DIR}/libvoracore.h"
+          ls -lh "${OUT_DIR}/libvoracore.so"
+          readelf -d "${OUT_DIR}/libvoracore.so" | head -n 20
 
       - name: Resolve Flutter packages
         working-directory: android/apps/usque_gui
@@ -108,13 +109,13 @@ jobs:
             --target-platform android-arm64 \
             --no-pub
 
-      - name: Upload Go-Core APK & AAR artifacts
+      - name: Upload Go-Core APK & libvoracore.so artifacts
         uses: actions/upload-artifact@v4
         with:
           name: VORA-Android-GoCore-arm64-v8a
           path: |
             android/apps/usque_gui/build/app/outputs/flutter-apk/app-release.apk
-            android/apps/usque_gui/android/app/libs/vora_go_core.aar
+            android/apps/usque_gui/android/app/src/main/jniLibs/arm64-v8a/libvoracore.so
 
       - name: Publish Go-Core Android Pre-Release
         env:

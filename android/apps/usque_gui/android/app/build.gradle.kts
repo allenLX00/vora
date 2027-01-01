@@ -198,7 +198,6 @@ flutter {
 }
 
 dependencies {
-    implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.aar"))))
     implementation("androidx.activity:activity:1.13.0")
     implementation("androidx.webkit:webkit:1.18.0")
     // M6-R9 Psiphon: official tunnel-core Android library, vendored in the
