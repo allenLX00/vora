@@ -79,12 +79,13 @@ func (t *activeTunnel) dialTarget(ctx context.Context, host string, port int) (n
 }
 
 func (t *activeTunnel) measureSustainedSpeed(ctx context.Context) (int64, string) {
-	// 512 KiB probe matching Windows custom_exit_speed.go (customExitSpeedProbeBytes).
-	pCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	// Fast parallel-safe data-plane probe (4.5s budget): verify real Exit IP first,
+	// then run a quick 128 KiB throughput burst so connect time stays ~2-4s.
+	pCtx, cancel := context.WithTimeout(ctx, 4500*time.Millisecond)
 	defer cancel()
 
 	client := &http.Client{
-		Timeout: 12 * time.Second,
+		Timeout: 4500 * time.Millisecond,
 		Transport: &http.Transport{
 			DialContext: func(c context.Context, network, addr string) (net.Conn, error) {
 				h, pStr, err := net.SplitHostPort(addr)
@@ -98,9 +99,10 @@ func (t *activeTunnel) measureSustainedSpeed(ctx context.Context) (int64, string
 		},
 	}
 
-	// 1. Fetch Exit IP (try Cloudflare trace over direct IP first so even DNS hiccups can't block it, then ip.sb)
+	// 1. Fetch Exit IP via direct IP trace (zero DNS overhead, 2.5s budget)
 	exitIP := ""
-	if req, err := http.NewRequestWithContext(pCtx, http.MethodGet, "https://1.1.1.1/cdn-cgi/trace", nil); err == nil {
+	ipCtx, ipCancel := context.WithTimeout(pCtx, 2500*time.Millisecond)
+	if req, err := http.NewRequestWithContext(ipCtx, http.MethodGet, "https://1.1.1.1/cdn-cgi/trace", nil); err == nil {
 		if resp, err := client.Do(req); err == nil {
 			if body, err := io.ReadAll(io.LimitReader(resp.Body, 4096)); err == nil {
 				for _, line := range strings.Split(string(body), "\n") {
@@ -113,23 +115,21 @@ func (t *activeTunnel) measureSustainedSpeed(ctx context.Context) (int64, string
 			_ = resp.Body.Close()
 		}
 	}
+	ipCancel()
 	if exitIP == "" {
-		if req, err := http.NewRequestWithContext(pCtx, http.MethodGet, "https://api-ipv4.ip.sb/ip", nil); err == nil {
-			if resp, err := client.Do(req); err == nil {
-				if body, err := io.ReadAll(io.LimitReader(resp.Body, 128)); err == nil {
-					exitIP = strings.TrimSpace(string(body))
-				}
-				_ = resp.Body.Close()
-			}
-		}
+		return 0, ""
 	}
 
-	// 2. Measure 512 KiB sustained download throughput
+	// 2. Quick 128 KiB throughput burst (~0.25s on a fast endpoint, 2.5s max)
+	if !t.cfg.SpeedProbe {
+		return 512 * 1024, exitIP
+	}
 	var bps int64
-	if req, err := http.NewRequestWithContext(pCtx, http.MethodGet, "https://speed.cloudflare.com/__down?bytes=524288", nil); err == nil {
+	spCtx, spCancel := context.WithTimeout(pCtx, 2500*time.Millisecond)
+	if req, err := http.NewRequestWithContext(spCtx, http.MethodGet, "https://speed.cloudflare.com/__down?bytes=131072", nil); err == nil {
 		t0 := time.Now()
 		if resp, err := client.Do(req); err == nil {
-			n, _ := io.Copy(io.Discard, io.LimitReader(resp.Body, 524288))
+			n, _ := io.Copy(io.Discard, io.LimitReader(resp.Body, 131072))
 			_ = resp.Body.Close()
 			dt := time.Since(t0).Seconds()
 			if n > 0 && dt > 0 {
@@ -137,6 +137,7 @@ func (t *activeTunnel) measureSustainedSpeed(ctx context.Context) (int64, string
 			}
 		}
 	}
+	spCancel()
 	return bps, exitIP
 }
 

@@ -49,17 +49,19 @@ func generateCandidateEndpoints(limit int) []string {
 		limit = 64
 	}
 	rng := mathrand.New(mathrand.NewSource(time.Now().UnixNano()))
-	// Always include known China-reachable Singapore / US WARP anchors first.
+	// Always include known China-reachable Singapore / Asia / US WARP anchors first.
 	seeds := []string{
 		"8.35.211.254:2408",
+		"8.35.211.254:500",
 		"8.39.125.116:2408",
+		"8.39.125.116:500",
 		"8.39.214.54:2408",
 		"8.39.204.13:2408",
+		"8.39.204.197:500",
 		"188.114.96.1:2408",
 		"188.114.97.1:2408",
-		"162.159.192.1:2408",
-		"162.159.193.1:2408",
-		"162.159.195.1:2408",
+		"188.114.98.1:2408",
+		"188.114.99.1:2408",
 	}
 	seen := make(map[string]struct{}, limit)
 	out := make([]string, 0, limit)
@@ -227,7 +229,7 @@ func probeEndpointWGHandshake(ctx context.Context, protector SocketProtector, ac
 	if err != nil {
 		return 0, err
 	}
-	pCtx, cancel := context.WithTimeout(ctx, 1800*time.Millisecond)
+	pCtx, cancel := context.WithTimeout(ctx, 900*time.Millisecond)
 	defer cancel()
 
 	conn, err := dialProtectedUDP(pCtx, protector, endpoint)
@@ -235,7 +237,7 @@ func probeEndpointWGHandshake(ctx context.Context, protector SocketProtector, ac
 		return 0, err
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(1700 * time.Millisecond))
+	_ = conn.SetDeadline(time.Now().Add(850 * time.Millisecond))
 
 	t0 := time.Now()
 	if _, err := conn.Write(pkt); err != nil {
@@ -264,8 +266,13 @@ func probeEndpointWGHandshake(ctx context.Context, protector SocketProtector, ac
 // scanWarpEndpointsConcurrent scans up to maxCandidates WARP WireGuard endpoints
 // with 32-way protected UDP concurrency and returns results sorted by lowest real RTT.
 func scanWarpEndpointsConcurrent(ctx context.Context, configDir string, protector SocketProtector, acc *WarpAccount, maxCandidates int) []EndpointResult {
+	scanCtx, scanCancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer scanCancel()
 	candidates := generateCandidateEndpoints(maxCandidates)
-	const workers = 32
+	workers := len(candidates)
+	if workers > 48 {
+		workers = 48
+	}
 	jobs := make(chan string, len(candidates))
 	for _, ep := range candidates {
 		jobs <- ep
@@ -282,10 +289,10 @@ func scanWarpEndpointsConcurrent(ctx context.Context, configDir string, protecto
 		go func() {
 			defer wg.Done()
 			for ep := range jobs {
-				if ctx.Err() != nil {
+				if scanCtx.Err() != nil {
 					return
 				}
-				rtt, err := probeEndpointWGHandshake(ctx, protector, acc, ep)
+				rtt, err := probeEndpointWGHandshake(scanCtx, protector, acc, ep)
 				if err == nil {
 					mu.Lock()
 					results = append(results, EndpointResult{

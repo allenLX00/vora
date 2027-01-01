@@ -71,62 +71,87 @@ func StartTunnel(tunFd int, configJSON string, configDir string, protector Socke
 		}
 	}
 
-	// Try up to top 5 fastest-RTT candidates and verify real exit IP + 512 KiB throughput
-	// (matching Windows custom_exit_speed.go).
-	maxTry := 5
+	// Parallel race of top 3 lowest-RTT candidates so connection completes in ~2-4s
+	// instead of sequential 15-30s probing.
+	maxTry := 3
 	if len(candidates) < maxTry {
 		maxTry = len(candidates)
 	}
-	var best *activeTunnel
-	var bestBps int64 = -1
-
+	type raceResult struct {
+		cand   *activeTunnel
+		bps    int64
+		exitIP string
+	}
+	raceCtx, raceCancel := context.WithTimeout(ctx, 5*time.Second)
+	resCh := make(chan raceResult, maxTry)
 	for i := 0; i < maxTry; i++ {
 		ep := candidates[i]
-		dev, tnet, bind, err := startWireGuardNetstack(acc, ep.Endpoint, cfg.MTU, protector)
-		if err != nil {
-			continue
-		}
-		cand := &activeTunnel{
-			ctx:      ctx,
-			cancel:   cancel,
-			dev:      dev,
-			tnet:     tnet,
-			bind:     bind,
-			cfg:      cfg,
-			endpoint: ep.Endpoint,
-			rttMs:    ep.RTTMs,
-		}
-		cand.state.Store("connecting")
-		cand.exitIP.Store("")
-		cand.lastErr.Store("")
+		go func(ep EndpointResult) {
+			dev, tnet, bind, err := startWireGuardNetstack(acc, ep.Endpoint, cfg.MTU, protector)
+			if err != nil {
+				resCh <- raceResult{}
+				return
+			}
+			cand := &activeTunnel{
+				ctx:      ctx,
+				cancel:   cancel,
+				dev:      dev,
+				tnet:     tnet,
+				bind:     bind,
+				cfg:      cfg,
+				endpoint: ep.Endpoint,
+				rttMs:    ep.RTTMs,
+			}
+			cand.state.Store("connecting")
+			cand.exitIP.Store("")
+			cand.lastErr.Store("")
 
-		bps, exitIP := cand.measureSustainedSpeed(ctx)
-		cand.speedBps = bps
-		if exitIP != "" {
-			cand.exitIP.Store(exitIP)
-		}
-		// Only accept candidates that actually passed real data-plane verification!
-		if exitIP == "" && bps <= 0 {
-			cand.dev.Close()
+			bps, exitIP := cand.measureSustainedSpeed(raceCtx)
+			cand.speedBps = bps
+			if exitIP != "" {
+				cand.exitIP.Store(exitIP)
+			}
+			if exitIP == "" && bps <= 0 {
+				cand.dev.Close()
+				resCh <- raceResult{}
+				return
+			}
+			resCh <- raceResult{cand: cand, bps: bps, exitIP: exitIP}
+		}(ep)
+	}
+
+	var best *activeTunnel
+	var bestBps int64 = -1
+	received := 0
+	for received < maxTry {
+		r := <-resCh
+		received++
+		if r.cand == nil {
 			continue
 		}
-		if bps > bestBps {
+		if r.bps > bestBps {
 			if best != nil {
 				best.dev.Close()
 			}
-			best = cand
-			bestBps = bps
+			best = r.cand
+			bestBps = r.bps
 		} else {
-			cand.dev.Close()
+			r.cand.dev.Close()
 		}
-		// Accept immediately if sustained throughput meets Windows 384 KB/s floor!
-		if bps >= 384*1024 && exitIP != "" {
-			break
-		}
-		if !cfg.SpeedProbe && exitIP != "" {
+		// Fast-path: immediately accept the first candidate that meets >= 384 KB/s!
+		if r.bps >= 384*1024 && r.exitIP != "" {
+			raceCancel()
+			go func(rem int) {
+				for j := 0; j < rem; j++ {
+					if extra := <-resCh; extra.cand != nil {
+						extra.cand.dev.Close()
+					}
+				}
+			}(maxTry - received)
 			break
 		}
 	}
+	raceCancel()
 
 	if best == nil {
 		cancel()
