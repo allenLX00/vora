@@ -204,6 +204,7 @@ internal object NativeEngine {
     }
 
     fun snapshot(): String? {
+        if (VoraGoEngine.isActive()) return VoraGoEngine.snapshotJson()
         if (!libraryLoaded) return null
         return nativeSnapshot()
     }

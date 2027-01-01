@@ -1,0 +1,192 @@
+package voracore
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"sync"
+	"time"
+)
+
+var (
+	globalMu sync.Mutex
+	current  *activeTunnel
+)
+
+// ScanWarpEndpoints registers (or loads) the WARP WireGuard account, concurrently
+// scans up to maxCandidates Cloudflare WARP endpoints using real Noise_IKpsk2
+// WireGuard Handshake RTT over protected UDP sockets, and returns a JSON array
+// of EndpointResult sorted by lowest RTT.
+func ScanWarpEndpoints(configDir string, protector SocketProtector, maxCandidates int) string {
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	acc, err := loadOrRegisterWarpAccount(ctx, configDir, protector)
+	if err != nil {
+		raw, _ := json.Marshal(map[string]any{"error": err.Error()})
+		return string(raw)
+	}
+	results := scanWarpEndpointsConcurrent(ctx, configDir, protector, acc, maxCandidates)
+	raw, _ := json.Marshal(map[string]any{
+		"endpoints": results,
+		"count":     len(results),
+	})
+	return string(raw)
+}
+
+// StartTunnel starts the Go WARP WireGuard engine (with automatic endpoint speed
+// ranking matching Windows v4.6.19 custom_exit_speed.go) + optional HTTP/SOCKS5
+// chained exit + local 127.0.0.1 HTTP/SOCKS5 listeners + optional Android tunFd
+// full-device VPN forwarding (pass tunFd < 0 for proxy-only mode).
+func StartTunnel(tunFd int, configJSON string, configDir string, protector SocketProtector) string {
+	var cfg TunnelConfig
+	if err := json.Unmarshal([]byte(configJSON), &cfg); err != nil {
+		return marshalErr(fmt.Errorf("invalid config json: %w", err))
+	}
+
+	StopTunnel()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	acc, err := loadOrRegisterWarpAccount(ctx, configDir, protector)
+	if err != nil {
+		cancel()
+		return marshalErr(err)
+	}
+
+	// Pick endpoint: explicit > fresh cache > live real-WG handshake scan.
+	var candidates []EndpointResult
+	if cfg.Endpoint != "" {
+		candidates = []EndpointResult{{Endpoint: cfg.Endpoint, RTTMs: 0}}
+	} else {
+		candidates = loadEndpointCache(configDir)
+		if len(candidates) == 0 {
+			candidates = scanWarpEndpointsConcurrent(ctx, configDir, protector, acc, 48)
+		}
+		if len(candidates) == 0 {
+			candidates = []EndpointResult{{Endpoint: "162.159.192.1:2408", RTTMs: 0}}
+		}
+	}
+
+	// Try up to top 3 fastest-RTT candidates and verify real exit IP + 512 KiB throughput
+	// (matching Windows custom_exit_speed.go).
+	maxTry := 3
+	if len(candidates) < maxTry {
+		maxTry = len(candidates)
+	}
+	var best *activeTunnel
+	var bestBps int64 = -1
+
+	for i := 0; i < maxTry; i++ {
+		ep := candidates[i]
+		dev, tnet, bind, err := startWireGuardNetstack(acc, ep.Endpoint, cfg.MTU, protector)
+		if err != nil {
+			continue
+		}
+		cand := &activeTunnel{
+			ctx:      ctx,
+			cancel:   cancel,
+			dev:      dev,
+			tnet:     tnet,
+			bind:     bind,
+			cfg:      cfg,
+			endpoint: ep.Endpoint,
+			rttMs:    ep.RTTMs,
+		}
+		cand.state.Store("connecting")
+		cand.exitIP.Store("")
+		cand.lastErr.Store("")
+
+		bps, exitIP := cand.measureSustainedSpeed(ctx)
+		cand.speedBps = bps
+		if exitIP != "" {
+			cand.exitIP.Store(exitIP)
+		}
+		if bps > bestBps {
+			if best != nil {
+				best.dev.Close()
+			}
+			best = cand
+			bestBps = bps
+		} else {
+			cand.dev.Close()
+		}
+		// Accept immediately if sustained throughput meets Windows 384 KB/s floor!
+		if bps >= 384*1024 && exitIP != "" {
+			break
+		}
+		if !cfg.SpeedProbe && exitIP != "" {
+			break
+		}
+	}
+
+	if best == nil {
+		cancel()
+		return marshalErr(fmt.Errorf("all WARP WireGuard endpoints failed"))
+	}
+
+	_ = best.startLocalProxies()
+	socksPort := cfg.SOCKS5Port
+	if socksPort <= 0 {
+		socksPort = 1080
+	}
+	if tunFd >= 0 {
+		attachTunFd(tunFd, cfg.MTU, socksPort)
+	}
+	best.state.Store("connected")
+	go best.runRateTicker()
+
+	globalMu.Lock()
+	current = best
+	globalMu.Unlock()
+
+	return GetStatusJSON()
+}
+
+// StopTunnel tears down the active Go WARP WireGuard tunnel, TUN bridge, and listeners.
+func StopTunnel() {
+	detachTunFd()
+	globalMu.Lock()
+	t := current
+	current = nil
+	globalMu.Unlock()
+	if t != nil {
+		t.state.Store("disconnected")
+		t.close()
+	}
+}
+
+// GetStatusJSON returns the current live TunnelStatus JSON for 1Hz UI polling.
+func GetStatusJSON() string {
+	globalMu.Lock()
+	t := current
+	globalMu.Unlock()
+	if t == nil {
+		raw, _ := json.Marshal(TunnelStatus{State: "disconnected", Protocol: "wireguard"})
+		return string(raw)
+	}
+	st, _ := t.state.Load().(string)
+	ip, _ := t.exitIP.Load().(string)
+	errMsg, _ := t.lastErr.Load().(string)
+	raw, _ := json.Marshal(TunnelStatus{
+		State:          st,
+		Protocol:       "wireguard",
+		ActiveEndpoint: t.endpoint,
+		ExitIP:         ip,
+		RTTMs:          t.rttMs,
+		SpeedBps:       t.speedBps,
+		RxBytes:        t.rxBytes.Load(),
+		TxBytes:        t.txBytes.Load(),
+		RxBps:          t.rxBps.Load(),
+		TxBps:          t.txBps.Load(),
+		Error:          errMsg,
+	})
+	return string(raw)
+}
+
+func marshalErr(err error) string {
+	raw, _ := json.Marshal(TunnelStatus{
+		State:    "error",
+		Protocol: "wireguard",
+		Error:    err.Error(),
+	})
+	return string(raw)
+}

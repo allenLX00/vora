@@ -14,3 +14,8 @@
 -keepclassmembers class * {
     @androidx.annotation.Keep <methods>;
 }
+
+# Preserve VoraGoEngine JNI bridge methods under R8
+-keep class io.github.georgexie2333.usque.VoraGoEngine {
+    *;
+}
