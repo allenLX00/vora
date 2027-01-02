@@ -13,14 +13,19 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
+	"github.com/xjasonlyu/tun2socks/v2/core/option"
 	"golang.zx2c4.com/wireguard/device"
 	"golang.zx2c4.com/wireguard/tun/netstack"
+	"gvisor.dev/gvisor/pkg/tcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
 var zeroTime time.Time
@@ -238,16 +243,17 @@ func (t *activeTunnel) measureSustainedSpeed(ctx context.Context) (int64, string
 		return 0, ""
 	}
 
-	// 2. Quick 128 KiB throughput burst (~0.25s on a fast endpoint, 2.5s max)
+	// 2. Sustained 512 KiB throughput burst (opens TCP congestion window past
+	// slow-start so speed ranking matches real steady-state download throughput).
 	if !t.cfg.SpeedProbe {
 		return 512 * 1024, exitIP
 	}
 	var bps int64
-	spCtx, spCancel := context.WithTimeout(pCtx, 2500*time.Millisecond)
-	if req, err := http.NewRequestWithContext(spCtx, http.MethodGet, "https://speed.cloudflare.com/__down?bytes=131072", nil); err == nil {
+	spCtx, spCancel := context.WithTimeout(pCtx, 4000*time.Millisecond)
+	if req, err := http.NewRequestWithContext(spCtx, http.MethodGet, "https://speed.cloudflare.com/__down?bytes=524288", nil); err == nil {
 		t0 := time.Now()
 		if resp, err := client.Do(req); err == nil {
-			n, _ := io.Copy(io.Discard, io.LimitReader(resp.Body, 131072))
+			n, _ := io.Copy(io.Discard, io.LimitReader(resp.Body, 524288))
 			_ = resp.Body.Close()
 			dt := time.Since(t0).Seconds()
 			if n > 0 && dt > 0 {
@@ -257,6 +263,32 @@ func (t *activeTunnel) measureSustainedSpeed(ctx context.Context) (int64, string
 	}
 	spCancel()
 	return bps, exitIP
+}
+
+// tuneNetstackTCP upgrades wireguard-go's embedded gVisor TCP stack from its
+// tiny-buffer Reno defaults to high-BDP settings (CUBIC congestion control,
+// RACK loss recovery, Nagle disabled, 1MB default / 4MB max send & receive
+// buffers with receive-buffer auto-tuning).
+func tuneNetstackTCP(tnet *netstack.Net) bool {
+	if tnet == nil {
+		return false
+	}
+	v := reflect.ValueOf(tnet).Elem()
+	f := v.FieldByName("stack")
+	if !f.IsValid() || f.IsNil() || !f.CanAddr() {
+		return false
+	}
+	s, ok := reflect.NewAt(f.Type(), unsafe.Pointer(f.UnsafeAddr())).Elem().Interface().(*stack.Stack)
+	if !ok || s == nil {
+		return false
+	}
+	_ = option.WithTCPSendBufferSizeRange(4<<10, 1<<20, 4<<20)(s)
+	_ = option.WithTCPReceiveBufferSizeRange(4<<10, 1<<20, 4<<20)(s)
+	_ = option.WithTCPModerateReceiveBuffer(true)(s)
+	_ = option.WithTCPCongestionControl("cubic")(s)
+	_ = option.WithTCPDelay(false)(s)
+	_ = option.WithTCPRecovery(tcpip.TCPRACKLossDetection)(s)
+	return true
 }
 
 func startWireGuardNetstack(
@@ -283,6 +315,7 @@ func startWireGuardNetstack(
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("create netstack tun: %w", err)
 	}
+	tuneNetstackTCP(tnet)
 
 	privRaw, err := base64.StdEncoding.DecodeString(acc.PrivateKey)
 	if err != nil {
@@ -339,6 +372,9 @@ func (t *activeTunnel) serveHTTPProxy(ln net.Listener) {
 		if err != nil {
 			return
 		}
+		if tc, ok := c.(*net.TCPConn); ok {
+			_ = tc.SetNoDelay(true)
+		}
 		go t.handleHTTPClient(c)
 	}
 }
@@ -386,6 +422,9 @@ func (t *activeTunnel) serveSOCKS5Proxy(ln net.Listener) {
 		c, err := ln.Accept()
 		if err != nil {
 			return
+		}
+		if tc, ok := c.(*net.TCPConn); ok {
+			_ = tc.SetNoDelay(true)
 		}
 		go t.handleSOCKS5Client(c)
 	}
@@ -669,7 +708,7 @@ func (t *activeTunnel) relayBidirectional(a, b net.Conn) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		buf := make([]byte, 64*1024)
+		buf := make([]byte, 128*1024)
 		n, _ := io.CopyBuffer(b, a, buf)
 		t.txBytes.Add(n)
 		if tc, ok := b.(interface{ CloseWrite() error }); ok {
@@ -678,7 +717,7 @@ func (t *activeTunnel) relayBidirectional(a, b net.Conn) {
 	}()
 	go func() {
 		defer wg.Done()
-		buf := make([]byte, 64*1024)
+		buf := make([]byte, 128*1024)
 		n, _ := io.CopyBuffer(a, b, buf)
 		t.rxBytes.Add(n)
 		if tc, ok := a.(interface{ CloseWrite() error }); ok {

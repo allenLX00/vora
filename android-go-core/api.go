@@ -52,31 +52,32 @@ func StartTunnel(tunFd int, configJSON string, configDir string, protector Socke
 		return marshalErr(err)
 	}
 
-	// Pick endpoint: explicit > fresh cache > live 112-way Windows-parity real-WG handshake scan.
+	// Pick endpoint: explicit > fast Asia/Singapore cache (<=110ms) > live 128-way real-WG handshake scan.
 	usedCache := false
 	var candidates []EndpointResult
 	if cfg.Endpoint != "" {
 		candidates = []EndpointResult{{Endpoint: cfg.Endpoint, RTTMs: 0}}
 	} else {
 		candidates = loadEndpointCache(configDir)
-		if len(candidates) > 0 && candidates[0].RTTMs <= 250 {
+		if len(candidates) > 0 && candidates[0].RTTMs <= 110 {
 			usedCache = true
 		} else {
-			candidates = scanWarpEndpointsConcurrent(ctx, configDir, protector, acc, 112)
+			candidates = scanWarpEndpointsConcurrent(ctx, configDir, protector, acc, 128)
 		}
 		if len(candidates) == 0 {
 			candidates = []EndpointResult{
 				{Endpoint: "8.35.211.254:2408", RTTMs: 0},
+				{Endpoint: "8.35.211.202:2408", RTTMs: 0},
 				{Endpoint: "8.39.125.116:2408", RTTMs: 0},
+				{Endpoint: "8.39.125.111:2408", RTTMs: 0},
+				{Endpoint: "8.6.112.71:2408", RTTMs: 0},
 				{Endpoint: "8.39.214.54:2408", RTTMs: 0},
-				{Endpoint: "8.39.204.13:2408", RTTMs: 0},
-				{Endpoint: "162.159.192.1:2408", RTTMs: 0},
 			}
 		}
 	}
 
 	raceCandidates := func(list []EndpointResult) *activeTunnel {
-		maxTry := 5
+		maxTry := 6
 		if len(list) < maxTry {
 			maxTry = len(list)
 		}
@@ -85,9 +86,9 @@ func StartTunnel(tunFd int, configJSON string, configDir string, protector Socke
 			bps    int64
 			exitIP string
 		}
-		raceBudget := 6 * time.Second
+		raceBudget := 7 * time.Second
 		if cfg.ChainExit.enabled() {
-			raceBudget = 9 * time.Second
+			raceBudget = 11 * time.Second
 		}
 		raceCtx, raceCancel := context.WithTimeout(ctx, raceBudget)
 		resCh := make(chan raceResult, maxTry)
@@ -149,7 +150,7 @@ func StartTunnel(tunFd int, configJSON string, configDir string, protector Socke
 			} else {
 				r.cand.dev.Close()
 			}
-			if r.bps >= 384*1024 && r.exitIP != "" {
+			if r.bps >= 600*1024 && r.exitIP != "" {
 				raceCancel()
 				go func(rem int) {
 					for j := 0; j < rem; j++ {
@@ -166,11 +167,21 @@ func StartTunnel(tunFd int, configJSON string, configDir string, protector Socke
 	}
 
 	best := raceCandidates(candidates)
-	// If cached endpoints went stale (e.g. WiFi <-> 5G switch), auto-rescan fresh 112 candidates once!
-	if best == nil && usedCache && cfg.Endpoint == "" {
-		fresh := scanWarpEndpointsConcurrent(ctx, configDir, protector, acc, 112)
+	// Windows-parity speed floor: if cached endpoints failed OR measured below
+	// 384 KB/s, auto-rescan fresh 128 candidates (Singapore-weighted) and keep the faster tunnel!
+	if cfg.Endpoint == "" && usedCache && (best == nil || (cfg.SpeedProbe && best.speedBps < 384*1024)) {
+		fresh := scanWarpEndpointsConcurrent(ctx, configDir, protector, acc, 128)
 		if len(fresh) > 0 {
-			best = raceCandidates(fresh)
+			if cand2 := raceCandidates(fresh); cand2 != nil {
+				if best == nil || cand2.speedBps > best.speedBps {
+					if best != nil {
+						best.dev.Close()
+					}
+					best = cand2
+				} else {
+					cand2.dev.Close()
+				}
+			}
 		}
 	}
 

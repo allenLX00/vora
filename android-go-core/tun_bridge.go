@@ -26,10 +26,13 @@ func attachTunFd(tunFd int, mtu int, socksPort int) {
 		socksPort = 1080
 	}
 	engine.Insert(&engine.Key{
-		Device:   fmt.Sprintf("fd://%d", dupFd),
-		Proxy:    fmt.Sprintf("socks5://127.0.0.1:%d", socksPort),
-		MTU:      mtu,
-		LogLevel: "silent",
+		Device:                   fmt.Sprintf("fd://%d", dupFd),
+		Proxy:                    fmt.Sprintf("socks5://127.0.0.1:%d", socksPort),
+		MTU:                      mtu,
+		LogLevel:                 "silent",
+		TCPModerateReceiveBuffer: true,
+		TCPSendBufferSize:        "2MB",
+		TCPReceiveBufferSize:     "2MB",
 	})
 	engine.Start()
 }
