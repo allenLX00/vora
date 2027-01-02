@@ -306,14 +306,16 @@ internal object VoraGoEngine {
                 start()
             }
 
-            val proc =
+            val pb =
                 ProcessBuilder(
                     bin.absolutePath,
                     "-listen",
                     "127.0.0.1:19808",
                     "-protect",
                     protectFile.absolutePath,
-                ).redirectErrorStream(true).start()
+                ).redirectErrorStream(true)
+            pb.environment()["SSL_CERT_DIR"] = "/apex/com.android.conscrypt/cacerts:/system/etc/security/cacerts"
+            val proc = pb.start()
             daemonProcess = proc
 
             repeat(25) {

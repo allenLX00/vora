@@ -79,6 +79,11 @@ func receiveTunFd(sockPath string) (int, error) {
 }
 
 func main() {
+	// On Android, GOOS=linux static binaries do not know about /apex/com.android.conscrypt/cacerts
+	// unless SSL_CERT_DIR is set before the first crypto/x509 system roots load.
+	if os.Getenv("SSL_CERT_DIR") == "" {
+		_ = os.Setenv("SSL_CERT_DIR", "/apex/com.android.conscrypt/cacerts:/system/etc/security/cacerts")
+	}
 	listenAddr := flag.String("listen", "127.0.0.1:19808", "control HTTP listen address")
 	protectSock := flag.String("protect", "", "Android LocalServerSocket path for VpnService.protect")
 	flag.Parse()
