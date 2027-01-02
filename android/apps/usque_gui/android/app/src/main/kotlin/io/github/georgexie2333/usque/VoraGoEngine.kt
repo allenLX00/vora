@@ -103,13 +103,15 @@ internal object VoraGoEngine {
     fun startUnderlay(
         configDir: File,
         vpnService: UsqueVpnService,
+        httpPort: Int = 8080,
+        socksPort: Int = 1080,
     ): Boolean {
         if (!ensureDaemonRunning(configDir, vpnService)) return false
         val cfg =
             JSONObject().apply {
                 put("mtu", 1280)
-                put("http_port", 8080)
-                put("socks_port", 1080)
+                put("http_port", httpPort)
+                put("socks_port", socksPort)
                 put("speed_probe", true)
             }
         val req =
@@ -117,12 +119,20 @@ internal object VoraGoEngine {
                 put("config_json", cfg.toString())
                 put("config_dir", configDir.absolutePath)
             }
-        android.util.Log.i("VoraGoCore", "startUnderlay (out-of-process WARP proxy-only for Psiphon)")
+        android.util.Log.i("VoraGoCore", "startUnderlay (out-of-process WARP proxy-only http=$httpPort socks=$socksPort)")
         val raw = httpPostJson("/start", req.toString(), timeoutMs = 25_000)
         android.util.Log.i("VoraGoCore", "startUnderlay result=$raw")
         val ok = runCatching { JSONObject(raw).optString("state") == "connected" }.getOrDefault(false)
         underlayActive.set(ok)
         return ok
+    }
+
+    fun reprotect() {
+        if (!underlayActive.get() && !active.get()) return
+        runCatching {
+            val raw = httpPostJson("/reprotect", "{}", timeoutMs = 3_000)
+            android.util.Log.i("VoraGoCore", "reprotect result=$raw")
+        }
     }
 
     fun attachPsiphonTun(

@@ -240,6 +240,18 @@ func AttachPsiphonTun(tunFd int, mtu int, psiphonSocksPort int) string {
 	return GetStatusJSON()
 }
 
+// ReprotectTunnel re-protects the active Go WARP WireGuard UDP socket via
+// VpnService.protect(fd) after Android establishes or replaces tun0 (e.g. when
+// Rust VPN Gate / OpenVPN finishes building its final_network TUN).
+func ReprotectTunnel() {
+	globalMu.Lock()
+	t := current
+	globalMu.Unlock()
+	if t != nil && t.bind != nil {
+		t.bind.Reprotect()
+	}
+}
+
 // StopTunnel tears down the active Go WARP WireGuard tunnel, TUN bridge, and listeners.
 func StopTunnel() {
 	detachTunFd()

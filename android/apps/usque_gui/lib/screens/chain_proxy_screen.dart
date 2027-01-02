@@ -78,7 +78,10 @@ ChainExitSettings _storedChainExit(UsqueProfile profile) =>
 /// anything.
 bool _chainPending(ChainExitSettings stored, ChainExitSettings draft) {
   if (draft.enabled != stored.enabled) return true;
-  if (draft.source != stored.source) return draft.profileId != null;
+  if (draft.source != stored.source) {
+    if (draft.source == ChainSource.psiphonVpn) return draft.enabled;
+    return draft.profileId != null;
+  }
   return draft != stored;
 }
 

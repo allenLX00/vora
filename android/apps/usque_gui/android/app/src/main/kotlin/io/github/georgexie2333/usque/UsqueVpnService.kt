@@ -1767,7 +1767,22 @@ class UsqueVpnService : VpnService() {
                             }
                         }
                     } else if (profile.vpnGateEnabled) {
-                        NativeEngine.startProxy(profileJson, secret, proxyPassword, this)
+                        val goUnderlay =
+                            VoraGoEngine.startUnderlay(
+                                File(noBackupFilesDir, "usque_config"),
+                                this,
+                                httpPort = 18082,
+                                socksPort = 11082,
+                            )
+                        val effectiveProfileJson =
+                            if (goUnderlay) {
+                                runCatching {
+                                    JSONObject(profileJson).apply { put("transport", "http2") }.toString()
+                                }.getOrDefault(profileJson)
+                            } else {
+                                profileJson
+                            }
+                        NativeEngine.startProxy(effectiveProfileJson, secret, proxyPassword, this)
                     } else {
                         NativeEngine.start(
                             descriptor.fd,
@@ -1834,6 +1849,9 @@ class UsqueVpnService : VpnService() {
                         fail(generation, "ANDROID_TUN_FAILED", "Could not apply the VPN Gate network configuration.")
                         return
                     }
+                // Re-protect Go WARP underlay UDP socket after final tun0 is established
+                // so WireGuard packets never loop back into the new VPN Gate TUN.
+                VoraGoEngine.reprotect()
                 if (!isCurrent(generation)) {
                     stopNativeRuntime(beginNativeStop())
                     return

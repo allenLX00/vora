@@ -562,6 +562,33 @@ pub(crate) async fn connect_h2_with_protector(
     .await
 }
 
+async fn connect_tcp_via_local_go_warp(endpoint: SocketAddr) -> Option<tokio::net::TcpStream> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect("127.0.0.1:18082").await.ok()?;
+    let _ = stream.set_nodelay(true);
+    let target = endpoint.to_string();
+    let req = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n");
+    stream.write_all(req.as_bytes()).await.ok()?;
+    let mut buf = Vec::with_capacity(256);
+    let mut byte = [0u8; 1];
+    while buf.len() < 4096 {
+        let n = stream.read(&mut byte).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.push(byte[0]);
+        if buf.ends_with(b"\r\n\r\n") {
+            break;
+        }
+    }
+    let header = std::str::from_utf8(&buf).ok()?;
+    if header.starts_with("HTTP/1.1 200") || header.starts_with("HTTP/1.0 200") {
+        Some(stream)
+    } else {
+        None
+    }
+}
+
 pub(crate) async fn connect_h2_with_cancellation(
     endpoint: SocketAddr,
     sni: &str,
@@ -589,12 +616,20 @@ pub(crate) async fn connect_h2_with_cancellation(
         drop(egress_lease);
         return Err(TransportError::UnderlyingNetworkChanged);
     }
-    let tcp = tokio::select! {
+    let tcp = if let Some(proxied) = tokio::select! {
         biased;
         _ = cancellation.cancelled() => return Err(TransportError::TunnelClosed),
-        result = timeout(CONNECT_TIMEOUT, socket.connect(endpoint)) => result,
-    }
-    .map_err(|_| TransportError::EndpointTimeout(endpoint))??;
+        result = timeout(CONNECT_TIMEOUT, connect_tcp_via_local_go_warp(endpoint)) => result.ok().flatten(),
+    } {
+        proxied
+    } else {
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => return Err(TransportError::TunnelClosed),
+            result = timeout(CONNECT_TIMEOUT, socket.connect(endpoint)) => result,
+        }
+        .map_err(|_| TransportError::EndpointTimeout(endpoint))??
+    };
     tcp.set_nodelay(true)?;
     if protector.network_generation().unwrap_or_default() != expected_generation {
         return Err(TransportError::UnderlyingNetworkChanged);

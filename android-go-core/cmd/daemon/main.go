@@ -96,6 +96,12 @@ func main() {
 		_, _ = w.Write([]byte("ok"))
 	})
 
+	mux.HandleFunc("/reprotect", func(w http.ResponseWriter, r *http.Request) {
+		voracore.ReprotectTunnel()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+
 	mux.HandleFunc("/start", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			ConfigJSON string `json:"config_json"`
