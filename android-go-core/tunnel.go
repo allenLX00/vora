@@ -77,6 +77,7 @@ type activeTunnel struct {
 	txBytes         atomic.Int64
 	rxBps           atomic.Int64
 	txBps           atomic.Int64
+	psiphonPort     atomic.Int32
 }
 
 func (t *activeTunnel) fetchExitGeoIP() {
@@ -145,10 +146,29 @@ func (t *activeTunnel) fetchExitGeoIP() {
 }
 
 func (t *activeTunnel) dialTarget(ctx context.Context, host string, port int) (net.Conn, error) {
+	if pp := int(t.psiphonPort.Load()); pp > 0 {
+		// Route app traffic through local Psiphon SOCKS5 (whose own upstream dials
+		// out through our 127.0.0.1:8080 Go WARP WireGuard underlay!).
+		localDial := (&net.Dialer{Timeout: 8 * time.Second}).DialContext
+		return dialThroughChainExit(ctx, localDial, ChainExitConfig{
+			Protocol: "socks5",
+			Host:     "127.0.0.1",
+			Port:     pp,
+		}, host, port)
+	}
 	if t.cfg.ChainExit.enabled() {
 		return dialThroughChainExit(ctx, t.tnet.DialContext, t.cfg.ChainExit, host, port)
 	}
 	return t.tnet.DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
+}
+
+func (t *activeTunnel) dialUnderlayOrTarget(ctx context.Context, host string, port int) (net.Conn, error) {
+	// When Psiphon uses 127.0.0.1:8080 as its WARP underlay, 8080 MUST dial
+	// directly over WARP WireGuard (never back into Psiphon) to avoid looping.
+	if t.psiphonPort.Load() > 0 {
+		return t.tnet.DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
+	}
+	return t.dialTarget(ctx, host, port)
 }
 
 func (t *activeTunnel) measureSustainedSpeed(ctx context.Context) (int64, string) {
@@ -345,7 +365,7 @@ func (t *activeTunnel) handleHTTPClient(client net.Conn) {
 	}
 	port, _ := strconv.Atoi(pStr)
 	dialCtx, cancel := context.WithTimeout(t.ctx, 15*time.Second)
-	upstream, err := t.dialTarget(dialCtx, h, port)
+	upstream, err := t.dialUnderlayOrTarget(dialCtx, h, port)
 	cancel()
 	if err != nil {
 		_, _ = io.WriteString(client, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 16\r\n\r\n502 Bad Gateway\n")

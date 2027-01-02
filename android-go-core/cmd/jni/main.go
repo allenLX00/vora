@@ -40,4 +40,9 @@ func vora_go_scan_warp_endpoints(dirC *C.char, maxCandidates C.int) *C.char {
 	return C.CString(res)
 }
 
+//export vora_go_attach_psiphon_tun
+func vora_go_attach_psiphon_tun(tunFd C.int, mtu C.int, psiphonPort C.int) *C.char {
+	return C.CString(voracore.AttachPsiphonTun(int(tunFd), int(mtu), int(psiphonPort)))
+}
+
 func main() {}

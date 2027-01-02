@@ -199,7 +199,10 @@ class PsiphonTunnelManager(
      * On any failure the tunnel is stopped again so the caller never
      * believes it is connected on a dead listener.
      */
-    fun start(region: String = ""): PsiphonStartOutcome {
+    fun start(
+        region: String = "",
+        upstreamProxyUrl: String = "",
+    ): PsiphonStartOutcome {
         synchronized(startLock) {
             if (running) {
                 return failed(PsiphonStartupFailure.ALREADY_RUNNING, region)
@@ -232,7 +235,7 @@ class PsiphonTunnelManager(
                             dataRootDirectory = dataRootDirectory.absolutePath,
                             socksPort = socksPort,
                             egressRegion = guarded.region,
-                            upstreamProxyUrl = "",
+                            upstreamProxyUrl = upstreamProxyUrl,
                         ),
                     )
                 } catch (_: IllegalArgumentException) {
@@ -310,9 +313,12 @@ class PsiphonTunnelManager(
     }
 
     /** Region change = full Stop + Start with a new config. */
-    fun restart(region: String = ""): PsiphonStartOutcome {
+    fun restart(
+        region: String = "",
+        upstreamProxyUrl: String = "",
+    ): PsiphonStartOutcome {
         stop()
-        return start(region)
+        return start(region, upstreamProxyUrl)
     }
 
     /** Asks the live tunnel to reconnect without a full restart. */

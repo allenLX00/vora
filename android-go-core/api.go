@@ -198,6 +198,32 @@ func StartTunnel(tunFd int, configJSON string, configDir string, protector Socke
 	return GetStatusJSON()
 }
 
+// AttachPsiphonTun binds Android's tunFd to the already-running Go WARP
+// WireGuard underlay while routing all SOCKS5/TUN app traffic through Psiphon's
+// local SOCKS5 port (Psiphon itself dials out via our 127.0.0.1:8080 WARP proxy).
+func AttachPsiphonTun(tunFd int, mtu int, psiphonSocksPort int) string {
+	globalMu.Lock()
+	t := current
+	globalMu.Unlock()
+	if t == nil {
+		return marshalErr(fmt.Errorf("warp underlay not running"))
+	}
+	if psiphonSocksPort <= 0 {
+		return marshalErr(fmt.Errorf("invalid psiphon socks port %d", psiphonSocksPort))
+	}
+	t.psiphonPort.Store(int32(psiphonSocksPort))
+	socksPort := t.cfg.SOCKS5Port
+	if socksPort <= 0 {
+		socksPort = 1080
+	}
+	if tunFd >= 0 {
+		attachTunFd(tunFd, mtu, socksPort)
+	}
+	t.state.Store("connected")
+	go t.fetchExitGeoIP()
+	return GetStatusJSON()
+}
+
 // StopTunnel tears down the active Go WARP WireGuard tunnel, TUN bridge, and listeners.
 func StopTunnel() {
 	detachTunFd()

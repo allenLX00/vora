@@ -1516,7 +1516,10 @@ class UsqueVpnService : VpnService() {
             onFailure(PsiphonStartupFailure.CONFIG_INVALID)
             return null
         }
-        val outcome = ensurePsiphonTunnel(region)
+        val underlayReady =
+            VoraGoEngine.startUnderlay(File(noBackupFilesDir, "usque_config"), this)
+        val upstreamProxy = if (underlayReady) "http://127.0.0.1:8080" else ""
+        val outcome = ensurePsiphonTunnel(region, upstreamProxy)
         if (outcome == null || !outcome.started) {
             onFailure(outcome?.failure ?: PsiphonStartupFailure.START)
             return null
@@ -1534,7 +1537,10 @@ class UsqueVpnService : VpnService() {
     // Starts the tunnel for [region], reusing the live one when it already
     // serves the same region, restarting it otherwise. Returns null only
     // when the manager itself cannot be reached (never a config error).
-    private fun ensurePsiphonTunnel(region: String): PsiphonStartOutcome? {
+    private fun ensurePsiphonTunnel(
+        region: String,
+        upstreamProxyUrl: String = "",
+    ): PsiphonStartOutcome? {
         return try {
             val manager = psiphonManager()
             if (manager.isRunning() && psiphonActiveRegion == region) {
@@ -1549,7 +1555,11 @@ class UsqueVpnService : VpnService() {
                 }
                 // A listener alone does not prove a live tunnel: restart.
             }
-            if (manager.isRunning()) manager.restart(region) else manager.start(region)
+            if (manager.isRunning()) {
+                manager.restart(region, upstreamProxyUrl)
+            } else {
+                manager.start(region, upstreamProxyUrl)
+            }
         } catch (_: Exception) {
             null
         }
@@ -1563,6 +1573,7 @@ class UsqueVpnService : VpnService() {
         runCatching {
             synchronized(psiphonManagerLock) { psiphonManagerInstance }?.stop()
         }
+        VoraGoEngine.stop()
     }
 
     private fun startConnection(
@@ -1707,9 +1718,24 @@ class UsqueVpnService : VpnService() {
             if (!isCurrent(generation)) return
             postPhase(generation, "connectingH3", null)
             val proxyPassword = loadProxyPassword(profile.id, profileJson)
+            val psiphonPort =
+                if (PsiphonProfileJson.isPsiphonChain(profileJson)) {
+                    runCatching {
+                        JSONObject(profileJson).optJSONObject("chain_exit")?.optInt("psiphon_socks_port", 0) ?: 0
+                    }.getOrDefault(0)
+                } else {
+                    0
+                }
             val startResult =
                 try {
-                    if (VoraGoEngine.shouldHandle(this, profileJson)) {
+                    if (psiphonPort > 0) {
+                        val goPsiphon = VoraGoEngine.attachPsiphonTun(descriptor.fd, psiphonPort)
+                        if (goPsiphon == NativeEngine.OK) {
+                            goPsiphon
+                        } else {
+                            NativeEngine.startProxy(profileJson, secret, proxyPassword, this)
+                        }
+                    } else if (VoraGoEngine.shouldHandle(this, profileJson)) {
                         val goRes =
                             VoraGoEngine.start(
                                 descriptor.fd,

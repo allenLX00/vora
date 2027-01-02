@@ -6,6 +6,7 @@ extern char* vora_go_start_tunnel(int tunFd, char* cfgC, char* dirC);
 extern void vora_go_stop_tunnel(void);
 extern char* vora_go_get_status_json(void);
 extern char* vora_go_scan_warp_endpoints(char* dirC, int maxCandidates);
+extern char* vora_go_attach_psiphon_tun(int tunFd, int mtu, int psiphonPort);
 
 static JavaVM *g_vm = NULL;
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -140,6 +141,20 @@ Java_io_github_georgexie2333_usque_VoraGoEngine_nativeScanWarpEndpoints(
     if (configDir && dir) (*env)->ReleaseStringUTFChars(env, configDir, dir);
 
     jstring out = (*env)->NewStringUTF(env, res ? res : "{\"endpoints\":[],\"count\":0}");
+    if (res) free(res);
+    return out;
+}
+
+JNIEXPORT jstring JNICALL
+Java_io_github_georgexie2333_usque_VoraGoEngine_nativeAttachPsiphonTun(
+    JNIEnv *env,
+    jclass clazz,
+    jint tunFd,
+    jint mtu,
+    jint psiphonPort) {
+    (void)clazz;
+    char *res = vora_go_attach_psiphon_tun((int)tunFd, (int)mtu, (int)psiphonPort);
+    jstring out = (*env)->NewStringUTF(env, res ? res : "{\"state\":\"error\"}");
     if (res) free(res);
     return out;
 }

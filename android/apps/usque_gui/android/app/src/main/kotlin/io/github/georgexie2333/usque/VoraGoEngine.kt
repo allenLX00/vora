@@ -10,6 +10,7 @@ internal object VoraGoEngine {
     private const val FLUTTER_PREFS = "FlutterSharedPreferences"
     private const val KEY_GO_WG_ENABLED = "flutter.vora_go_wg_enabled"
     private val active = AtomicBoolean(false)
+    private val underlayActive = AtomicBoolean(false)
 
     private val libraryLoaded: Boolean =
         try {
@@ -74,8 +75,50 @@ internal object VoraGoEngine {
         }
     }
 
+    fun startUnderlay(
+        configDir: File,
+        vpnService: UsqueVpnService,
+    ): Boolean {
+        if (!libraryLoaded) return false
+        val cfg = JSONObject()
+        cfg.put("mtu", 1280)
+        cfg.put("http_port", 8080)
+        cfg.put("socks_port", 1080)
+        cfg.put("speed_probe", true)
+        android.util.Log.i("VoraGoCore", "startUnderlay (WARP proxy-only for Psiphon)")
+        val raw = nativeStartTunnel(-1, cfg.toString(), configDir.absolutePath, vpnService)
+        android.util.Log.i("VoraGoCore", "startUnderlay result=$raw")
+        val ok = runCatching { JSONObject(raw).optString("state") == "connected" }.getOrDefault(false)
+        underlayActive.set(ok)
+        return ok
+    }
+
+    fun attachPsiphonTun(
+        tunFd: Int,
+        psiphonSocksPort: Int,
+    ): Int {
+        if (!libraryLoaded) return NativeEngine.ERROR_NOT_LINKED
+        val raw = nativeAttachPsiphonTun(tunFd, 1280, psiphonSocksPort)
+        android.util.Log.i("VoraGoCore", "attachPsiphonTun port=$psiphonSocksPort result=$raw")
+        return try {
+            val st = JSONObject(raw)
+            if (st.optString("state") == "connected") {
+                active.set(true)
+                NativeEngine.OK
+            } else {
+                active.set(false)
+                NativeEngine.ERROR_TRANSPORT_FAILURE
+            }
+        } catch (_: Exception) {
+            active.set(false)
+            NativeEngine.ERROR_TRANSPORT_FAILURE
+        }
+    }
+
     fun stop(): Boolean {
-        if (!active.getAndSet(false)) return true
+        val wasActive = active.getAndSet(false)
+        val wasUnderlay = underlayActive.getAndSet(false)
+        if (!wasActive && !wasUnderlay) return true
         if (!libraryLoaded) return true
         return try {
             nativeStopTunnel()
@@ -236,5 +279,12 @@ internal object VoraGoEngine {
         configDir: String,
         vpnService: VpnService,
         maxCandidates: Int,
+    ): String
+
+    @JvmStatic
+    private external fun nativeAttachPsiphonTun(
+        tunFd: Int,
+        mtu: Int,
+        psiphonPort: Int,
     ): String
 }
