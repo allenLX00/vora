@@ -564,11 +564,11 @@ impl WarpCatalogueSource for Source {
             return Err(DirectoryError::Unavailable);
         }
         // When the Go WARP WireGuard core is active (127.0.0.1:8080 listening),
-        // tun0 already routes normal HTTP cleanly through WARP — use DirectCatalogueHttp
-        // instead of spinning up a separate Rust MASQUE headless session that times out.
+        // route the directory fetch directly through http://127.0.0.1:8080 so it
+        // rides inside Go WARP WireGuard (never bypassing tun0 to the China ISP).
         if self.allow_physical
             && tokio::net::TcpStream::connect("127.0.0.1:8080").await.is_ok()
-            && let Ok(http) = DirectCatalogueHttp::new()
+            && let Ok(http) = DirectCatalogueHttp::via_local_proxy("http://127.0.0.1:8080")
         {
             return Ok(Arc::new(http));
         }

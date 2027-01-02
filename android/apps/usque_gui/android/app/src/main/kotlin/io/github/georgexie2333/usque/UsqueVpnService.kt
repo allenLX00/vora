@@ -1729,7 +1729,12 @@ class UsqueVpnService : VpnService() {
             val startResult =
                 try {
                     if (psiphonPort > 0) {
-                        val goPsiphon = VoraGoEngine.attachPsiphonTun(descriptor.fd, psiphonPort)
+                        val goPsiphon =
+                            VoraGoEngine.attachPsiphonTun(
+                                descriptor.fd,
+                                psiphonPort,
+                                File(noBackupFilesDir, "usque_config"),
+                            )
                         if (goPsiphon == NativeEngine.OK) {
                             goPsiphon
                         } else {

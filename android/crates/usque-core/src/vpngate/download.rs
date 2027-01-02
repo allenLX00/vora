@@ -123,6 +123,18 @@ impl DirectCatalogueHttp {
             .map_err(|_| DirectoryError::Request)?;
         Ok(Self { client })
     }
+
+    pub fn via_local_proxy(proxy_url: &str) -> Result<Self, DirectoryError> {
+        let proxy = reqwest::Proxy::all(proxy_url).map_err(|_| DirectoryError::Request)?;
+        let client = reqwest::Client::builder()
+            .proxy(proxy)
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(RESPONSE_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|_| DirectoryError::Request)?;
+        Ok(Self { client })
+    }
 }
 #[async_trait]
 impl CatalogueHttp for DirectCatalogueHttp {

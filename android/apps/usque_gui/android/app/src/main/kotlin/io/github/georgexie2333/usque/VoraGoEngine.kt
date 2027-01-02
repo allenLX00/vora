@@ -1,37 +1,52 @@
 package io.github.georgexie2333.usque
 
 import android.content.Context
-import android.net.VpnService
+import android.net.LocalServerSocket
+import android.net.LocalSocket
+import android.net.LocalSocketAddress
+import android.os.ParcelFileDescriptor
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.concurrent.atomic.AtomicBoolean
 
 internal object VoraGoEngine {
     private const val FLUTTER_PREFS = "FlutterSharedPreferences"
     private const val KEY_GO_WG_ENABLED = "flutter.vora_go_wg_enabled"
+    private const val DAEMON_URL = "http://127.0.0.1:19808"
+
     private val active = AtomicBoolean(false)
     private val underlayActive = AtomicBoolean(false)
+    private val lock = Any()
 
-    private val libraryLoaded: Boolean =
-        try {
-            System.loadLibrary("voracore")
-            true
-        } catch (_: UnsatisfiedLinkError) {
-            false
-        }
+    @Volatile
+    private var daemonProcess: Process? = null
+
+    @Volatile
+    private var protectServer: LocalServerSocket? = null
+
+    @Volatile
+    private var protectBindSocket: LocalSocket? = null
+
+    @Volatile
+    private var currentVpnService: UsqueVpnService? = null
 
     fun isActive(): Boolean = active.get()
 
     /**
      * Use the Windows-parity Go WARP WireGuard + endpoint speed-ranking core when
      * enabled (default true on Go-Core builds) and the profile is direct WARP or
-     * HTTP/SOCKS5 chained exit (leaving VPN Gate / Proton / Psiphon on Rust).
+     * HTTP/SOCKS5 chained exit (leaving VPN Gate / Proton on Rust; Psiphon uses
+     * startUnderlay + attachPsiphonTun explicitly).
      */
     fun shouldHandle(
         context: Context,
         profileJson: String,
     ): Boolean {
-        if (!libraryLoaded) return false
+        val bin = File(context.applicationInfo.nativeLibraryDir, "libvoracore.so")
+        if (!bin.isFile) return false
         val prefs = context.getSharedPreferences(FLUTTER_PREFS, Context.MODE_PRIVATE)
         val enabled = prefs.getBoolean(KEY_GO_WG_ENABLED, true)
         if (!enabled) return false
@@ -55,10 +70,19 @@ internal object VoraGoEngine {
         configDir: File,
         vpnService: UsqueVpnService,
     ): Int {
-        if (!libraryLoaded) return NativeEngine.ERROR_NOT_LINKED
+        if (!ensureDaemonRunning(configDir, vpnService)) {
+            return NativeEngine.ERROR_NOT_LINKED
+        }
         val cfg = buildTunnelConfig(profileJson, configDir)
         android.util.Log.i("VoraGoCore", "start tunFd=$tunFd cfg=${cfg.optString("mtu")} chain=${cfg.has("chain_exit")}")
-        val raw = nativeStartTunnel(tunFd, cfg.toString(), configDir.absolutePath, vpnService)
+        val tunSockFile = startTunFdHandoff(configDir, tunFd)
+        val req =
+            JSONObject().apply {
+                put("config_json", cfg.toString())
+                put("config_dir", configDir.absolutePath)
+                if (tunSockFile != null) put("tun_sock", tunSockFile.absolutePath)
+            }
+        val raw = httpPostJson("$DAEMON_URL/start", req.toString(), timeoutMs = 28_000)
         android.util.Log.i("VoraGoCore", "start result=$raw")
         return try {
             val st = JSONObject(raw)
@@ -79,14 +103,21 @@ internal object VoraGoEngine {
         configDir: File,
         vpnService: UsqueVpnService,
     ): Boolean {
-        if (!libraryLoaded) return false
-        val cfg = JSONObject()
-        cfg.put("mtu", 1280)
-        cfg.put("http_port", 8080)
-        cfg.put("socks_port", 1080)
-        cfg.put("speed_probe", true)
-        android.util.Log.i("VoraGoCore", "startUnderlay (WARP proxy-only for Psiphon)")
-        val raw = nativeStartTunnel(-1, cfg.toString(), configDir.absolutePath, vpnService)
+        if (!ensureDaemonRunning(configDir, vpnService)) return false
+        val cfg =
+            JSONObject().apply {
+                put("mtu", 1280)
+                put("http_port", 8080)
+                put("socks_port", 1080)
+                put("speed_probe", true)
+            }
+        val req =
+            JSONObject().apply {
+                put("config_json", cfg.toString())
+                put("config_dir", configDir.absolutePath)
+            }
+        android.util.Log.i("VoraGoCore", "startUnderlay (out-of-process WARP proxy-only for Psiphon)")
+        val raw = httpPostJson("$DAEMON_URL/start", req.toString(), timeoutMs = 25_000)
         android.util.Log.i("VoraGoCore", "startUnderlay result=$raw")
         val ok = runCatching { JSONObject(raw).optString("state") == "connected" }.getOrDefault(false)
         underlayActive.set(ok)
@@ -96,9 +127,16 @@ internal object VoraGoEngine {
     fun attachPsiphonTun(
         tunFd: Int,
         psiphonSocksPort: Int,
+        configDir: File,
     ): Int {
-        if (!libraryLoaded) return NativeEngine.ERROR_NOT_LINKED
-        val raw = nativeAttachPsiphonTun(tunFd, 1280, psiphonSocksPort)
+        val tunSockFile = startTunFdHandoff(configDir, tunFd)
+        val req =
+            JSONObject().apply {
+                put("mtu", 1280)
+                put("psiphon_port", psiphonSocksPort)
+                if (tunSockFile != null) put("tun_sock", tunSockFile.absolutePath)
+            }
+        val raw = httpPostJson("$DAEMON_URL/attach_psiphon", req.toString(), timeoutMs = 10_000)
         android.util.Log.i("VoraGoCore", "attachPsiphonTun port=$psiphonSocksPort result=$raw")
         return try {
             val st = JSONObject(raw)
@@ -118,31 +156,25 @@ internal object VoraGoEngine {
     fun stop(): Boolean {
         val wasActive = active.getAndSet(false)
         val wasUnderlay = underlayActive.getAndSet(false)
-        if (!wasActive && !wasUnderlay) return true
-        if (!libraryLoaded) return true
-        return try {
-            nativeStopTunnel()
-            true
-        } catch (_: Exception) {
-            false
+        if (!wasActive && !wasUnderlay && daemonProcess == null) return true
+        runCatching { httpPostJson("$DAEMON_URL/stop", "{}", timeoutMs = 2_000) }
+        synchronized(lock) {
+            runCatching { daemonProcess?.destroy() }
+            daemonProcess = null
+            runCatching { protectServer?.close() }
+            protectServer = null
+            runCatching { protectBindSocket?.close() }
+            protectBindSocket = null
+            currentVpnService = null
         }
-    }
-
-    fun scanWarpEndpoints(
-        configDir: File,
-        vpnService: UsqueVpnService,
-        maxCandidates: Int = 48,
-    ): String {
-        if (!libraryLoaded) return """{"endpoints":[],"count":0,"error":"libvoracore not loaded"}"""
-        return runCatching {
-            nativeScanWarpEndpoints(configDir.absolutePath, vpnService, maxCandidates)
-        }.getOrDefault("""{"endpoints":[],"count":0}""")
+        return true
     }
 
     fun snapshotJson(): String {
         val raw =
-            if (libraryLoaded) {
-                runCatching { nativeGetStatusJson() }.getOrDefault("""{"state":"disconnected"}""")
+            if (active.get()) {
+                runCatching { httpGet("$DAEMON_URL/status", timeoutMs = 1_500) }
+                    .getOrDefault("""{"state":"disconnected"}""")
             } else {
                 """{"state":"disconnected"}"""
             }
@@ -175,8 +207,8 @@ internal object VoraGoEngine {
         out.put("tx_bps", txBps)
         out.put("rtt_ms", st.optLong("rtt_ms", 0L))
         if (state == "connected") {
-            out.put("active_frontends", org.json.JSONArray(listOf("http", "socks5")))
-            out.put("active_listeners", org.json.JSONArray(listOf("127.0.0.1:8080", "127.0.0.1:1080")))
+            out.put("active_frontends", JSONArray(listOf("http", "socks5")))
+            out.put("active_listeners", JSONArray(listOf("127.0.0.1:8080", "127.0.0.1:1080")))
         }
         val exitIp = st.optString("exit_ip", "")
         if (exitIp.isNotEmpty()) {
@@ -206,6 +238,178 @@ internal object VoraGoEngine {
         }
         return out.toString()
     }
+
+    private fun ensureDaemonRunning(
+        configDir: File,
+        vpnService: UsqueVpnService,
+    ): Boolean {
+        synchronized(lock) {
+            currentVpnService = vpnService
+            val existing = daemonProcess
+            if (existing != null && existing.isAlive && isDaemonHealthy()) {
+                return true
+            }
+            runCatching { existing?.destroy() }
+            daemonProcess = null
+            runCatching { protectServer?.close() }
+            protectServer = null
+            runCatching { protectBindSocket?.close() }
+            protectBindSocket = null
+
+            val bin = File(vpnService.applicationInfo.nativeLibraryDir, "libvoracore.so")
+            if (!bin.isFile) return false
+            configDir.mkdirs()
+
+            val protectFile = File(configDir, "vora_protect.sock")
+            if (protectFile.exists()) protectFile.delete()
+            val bindSock = LocalSocket()
+            bindSock.bind(LocalSocketAddress(protectFile.absolutePath, LocalSocketAddress.Namespace.FILESYSTEM))
+            val server = LocalServerSocket(bindSock.fileDescriptor)
+            protectBindSocket = bindSock
+            protectServer = server
+
+            Thread(
+                {
+                    while (!Thread.currentThread().isInterrupted) {
+                        val client =
+                            try {
+                                server.accept()
+                            } catch (_: Exception) {
+                                break
+                            }
+                        try {
+                            client.inputStream.read()
+                            val fds = client.ancillaryFileDescriptors
+                            var ok = false
+                            val svc = currentVpnService
+                            if (svc != null && fds != null && fds.isNotEmpty()) {
+                                val pfd = ParcelFileDescriptor.dup(fds[0])
+                                try {
+                                    ok = svc.protect(pfd.fd)
+                                } finally {
+                                    pfd.close()
+                                }
+                            }
+                            client.outputStream.write(if (ok) 1 else 0)
+                            client.outputStream.flush()
+                        } catch (_: Exception) {
+                            // Best-effort single protect call
+                        } finally {
+                            runCatching { client.close() }
+                        }
+                    }
+                },
+                "vora-protect-server",
+            ).apply {
+                isDaemon = true
+                start()
+            }
+
+            val proc =
+                ProcessBuilder(
+                    bin.absolutePath,
+                    "-listen",
+                    "127.0.0.1:19808",
+                    "-protect",
+                    protectFile.absolutePath,
+                ).redirectErrorStream(true).start()
+            daemonProcess = proc
+
+            repeat(25) {
+                if (!proc.isAlive) return false
+                if (isDaemonHealthy()) return true
+                Thread.sleep(80)
+            }
+            return isDaemonHealthy()
+        }
+    }
+
+    private fun startTunFdHandoff(
+        configDir: File,
+        tunFd: Int,
+    ): File? {
+        if (tunFd < 0) return null
+        configDir.mkdirs()
+        val tunFile = File(configDir, "vora_tun_${System.nanoTime()}.sock")
+        if (tunFile.exists()) tunFile.delete()
+        val bindSock = LocalSocket()
+        bindSock.bind(LocalSocketAddress(tunFile.absolutePath, LocalSocketAddress.Namespace.FILESYSTEM))
+        val server = LocalServerSocket(bindSock.fileDescriptor)
+        val pfd = ParcelFileDescriptor.fromFd(tunFd)
+        Thread(
+            {
+                try {
+                    val client = server.accept()
+                    try {
+                        client.setFileDescriptorsForSend(arrayOf(pfd.fileDescriptor))
+                        client.outputStream.write(1)
+                        client.outputStream.flush()
+                    } finally {
+                        runCatching { client.close() }
+                    }
+                } catch (_: Exception) {
+                    // Handshake timed out or cancelled
+                } finally {
+                    runCatching { pfd.close() }
+                    runCatching { server.close() }
+                    runCatching { bindSock.close() }
+                    runCatching { tunFile.delete() }
+                }
+            },
+            "vora-tun-handoff",
+        ).apply {
+            isDaemon = true
+            start()
+        }
+        return tunFile
+    }
+
+    private fun isDaemonHealthy(): Boolean =
+        runCatching {
+            val conn = URL("$DAEMON_URL/health").openConnection() as HttpURLConnection
+            conn.connectTimeout = 500
+            conn.readTimeout = 500
+            try {
+                conn.responseCode == 200
+            } finally {
+                conn.disconnect()
+            }
+        }.getOrDefault(false)
+
+    private fun httpGet(
+        urlStr: String,
+        timeoutMs: Int,
+    ): String {
+        val conn = URL(urlStr).openConnection() as HttpURLConnection
+        conn.connectTimeout = timeoutMs
+        conn.readTimeout = timeoutMs
+        return try {
+            conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun httpPostJson(
+        urlStr: String,
+        body: String,
+        timeoutMs: Int,
+    ): String =
+        runCatching {
+            val conn = URL(urlStr).openConnection() as HttpURLConnection
+            conn.requestMethod = "POST"
+            conn.doOutput = true
+            conn.connectTimeout = 5_000
+            conn.readTimeout = timeoutMs
+            conn.setRequestProperty("Content-Type", "application/json")
+            try {
+                conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                val stream = if (conn.responseCode in 200..299) conn.inputStream else conn.errorStream
+                stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: """{"state":"error"}"""
+            } finally {
+                conn.disconnect()
+            }
+        }.getOrDefault("""{"state":"error","error":"daemon request failed"}""")
 
     private fun buildTunnelConfig(
         profileJson: String,
@@ -259,32 +463,4 @@ internal object VoraGoEngine {
             plaintext.fill(0)
         }
     }
-
-    @JvmStatic
-    private external fun nativeStartTunnel(
-        tunFd: Int,
-        configJson: String,
-        configDir: String,
-        vpnService: VpnService,
-    ): String
-
-    @JvmStatic
-    private external fun nativeStopTunnel()
-
-    @JvmStatic
-    private external fun nativeGetStatusJson(): String
-
-    @JvmStatic
-    private external fun nativeScanWarpEndpoints(
-        configDir: String,
-        vpnService: VpnService,
-        maxCandidates: Int,
-    ): String
-
-    @JvmStatic
-    private external fun nativeAttachPsiphonTun(
-        tunFd: Int,
-        mtu: Int,
-        psiphonPort: Int,
-    ): String
 }
