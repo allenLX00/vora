@@ -211,6 +211,11 @@ func AttachPsiphonTun(tunFd int, mtu int, psiphonSocksPort int) string {
 	if psiphonSocksPort <= 0 {
 		return marshalErr(fmt.Errorf("invalid psiphon socks port %d", psiphonSocksPort))
 	}
+	// Re-protect the WARP UDP socket now that tun0 is established so WireGuard
+	// packets never loop back into tun0 after Builder.establish().
+	if t.bind != nil {
+		t.bind.Reprotect()
+	}
 	t.psiphonPort.Store(int32(psiphonSocksPort))
 	socksPort := t.cfg.SOCKS5Port
 	if socksPort <= 0 {

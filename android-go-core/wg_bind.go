@@ -94,6 +94,24 @@ func (b *warpProtectedBind) Close() error {
 
 func (b *warpProtectedBind) SetMark(mark uint32) error { return nil }
 
+// Reprotect calls VpnService.protect(fd) on the live WireGuard UDP socket.
+// Needed when the WARP underlay started before Builder.establish() (e.g. for
+// Psiphon) so the socket stays protected once tun0 becomes the default route.
+func (b *warpProtectedBind) Reprotect() {
+	b.mu.Lock()
+	sock := b.socket
+	prot := b.protector
+	b.mu.Unlock()
+	if sock == nil || prot == nil {
+		return
+	}
+	if rc, err := sock.SyscallConn(); err == nil {
+		_ = rc.Control(func(fd uintptr) {
+			_ = prot.Protect(int(fd))
+		})
+	}
+}
+
 func (b *warpProtectedBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 	b.mu.Lock()
 	sock := b.socket
