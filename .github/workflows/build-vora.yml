@@ -12,7 +12,7 @@ permissions:
   contents: write
 
 env:
-  APP_VERSION: "4.6.26"
+  APP_VERSION: "4.6.27"
   GO_VERSION: "1.26.3"
   MIHOMO_VERSION: "v1.19.34"
 

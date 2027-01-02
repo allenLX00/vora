@@ -19,15 +19,13 @@ func protectedDialer(protector SocketProtector) *net.Dialer {
 			if protector == nil {
 				return nil
 			}
-			var ctrlErr error
-			if err := c.Control(func(fd uintptr) {
-				if !protector.Protect(int(fd)) {
-					ctrlErr = syscall.EPERM
-				}
-			}); err != nil {
-				return err
-			}
-			return ctrlErr
+			_ = c.Control(func(fd uintptr) {
+				// Best-effort VpnService.protect(fd): succeeds once tun0 is active;
+				// before Builder.establish() (e.g. WARP underlay for Psiphon), Android
+				// may return false even though no VPN loop exists yet — never fail with EPERM.
+				_ = protector.Protect(int(fd))
+			})
+			return nil
 		},
 	}
 }
@@ -40,15 +38,13 @@ func protectedListenConfig(protector SocketProtector) net.ListenConfig {
 			if protector == nil {
 				return nil
 			}
-			var ctrlErr error
-			if err := c.Control(func(fd uintptr) {
-				if !protector.Protect(int(fd)) {
-					ctrlErr = syscall.EPERM
-				}
-			}); err != nil {
-				return err
-			}
-			return ctrlErr
+			_ = c.Control(func(fd uintptr) {
+				// Best-effort VpnService.protect(fd): succeeds once tun0 is active;
+				// before Builder.establish() (e.g. WARP underlay for Psiphon), Android
+				// may return false even though no VPN loop exists yet — never fail with EPERM.
+				_ = protector.Protect(int(fd))
+			})
+			return nil
 		},
 	}
 }
