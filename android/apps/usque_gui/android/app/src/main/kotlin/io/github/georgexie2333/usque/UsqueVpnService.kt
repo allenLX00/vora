@@ -1710,12 +1710,31 @@ class UsqueVpnService : VpnService() {
             val startResult =
                 try {
                     if (VoraGoEngine.shouldHandle(this, profileJson)) {
-                        VoraGoEngine.start(
-                            descriptor.fd,
-                            profileJson,
-                            File(noBackupFilesDir, "usque_config"),
-                            this,
-                        )
+                        val goRes =
+                            VoraGoEngine.start(
+                                descriptor.fd,
+                                profileJson,
+                                File(noBackupFilesDir, "usque_config"),
+                                this,
+                            )
+                        if (goRes == NativeEngine.OK) {
+                            goRes
+                        } else {
+                            // Automatic seamless fallback to Rust MASQUE H3/H2 (TCP:443) when
+                            // WireGuard UDP is blocked or throttled on the current network.
+                            android.util.Log.w("VoraGoCore", "Go WG failed ($goRes), falling back to Rust MASQUE")
+                            if (profile.vpnGateEnabled) {
+                                NativeEngine.startProxy(profileJson, secret, proxyPassword, this)
+                            } else {
+                                NativeEngine.start(
+                                    descriptor.fd,
+                                    profileJson,
+                                    secret,
+                                    proxyPassword,
+                                    this,
+                                )
+                            }
+                        }
                     } else if (profile.vpnGateEnabled) {
                         NativeEngine.startProxy(profileJson, secret, proxyPassword, this)
                     } else {

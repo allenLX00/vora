@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -72,32 +74,51 @@ func loadOrRegisterWarpAccount(ctx context.Context, configDir string, protector 
 	})
 
 	dialer := protectedDialer(protector)
-	client := &http.Client{
-		Timeout: 15 * time.Second,
-		Transport: &http.Transport{
-			DialContext: dialer.DialContext,
-		},
+	// Try normal DNS first, then fall back to direct Cloudflare API IPs in case
+	// ISP DNS poisons api.cloudflareclient.com.
+	dialAddrs := []string{"", "162.159.192.1:443", "162.159.195.1:443"}
+	var resp *http.Response
+	var lastErr error
+	for _, overrideAddr := range dialAddrs {
+		override := overrideAddr
+		client := &http.Client{
+			Timeout: 8 * time.Second,
+			Transport: &http.Transport{
+				DialContext: func(c context.Context, network, addr string) (net.Conn, error) {
+					if override != "" {
+						return dialer.DialContext(c, "tcp4", override)
+					}
+					return dialer.DialContext(c, network, addr)
+				},
+				TLSClientConfig: &tls.Config{ServerName: "api.cloudflareclient.com"},
+			},
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, warpRegEndpoint, bytes.NewReader(payload))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("User-Agent", "okhttp/3.12.1")
+		req.Header.Set("CF-Client-Version", "a-6.11-2223")
+		r, err := client.Do(req)
+		if err == nil && r.StatusCode >= 200 && r.StatusCode < 300 {
+			resp = r
+			break
+		}
+		if r != nil {
+			lastErr = fmt.Errorf("warp register HTTP %d", r.StatusCode)
+			_ = r.Body.Close()
+		} else {
+			lastErr = err
+		}
 	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, warpRegEndpoint, bytes.NewReader(payload))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", "okhttp/3.12.1")
-	req.Header.Set("CF-Client-Version", "a-6.11-2223")
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("warp register request: %w", err)
+	if resp == nil {
+		return nil, fmt.Errorf("warp register request: %w", lastErr)
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 	if err != nil {
 		return nil, err
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("warp register HTTP %d", resp.StatusCode)
 	}
 
 	var regResp struct {

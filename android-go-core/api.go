@@ -53,13 +53,15 @@ func StartTunnel(tunFd int, configJSON string, configDir string, protector Socke
 	}
 
 	// Pick endpoint: explicit > fresh cache > live 112-way Windows-parity real-WG handshake scan.
+	usedCache := false
 	var candidates []EndpointResult
 	if cfg.Endpoint != "" {
 		candidates = []EndpointResult{{Endpoint: cfg.Endpoint, RTTMs: 0}}
 	} else {
 		candidates = loadEndpointCache(configDir)
-		// Discard slow cached endpoints (> 250ms) and rescan for fast Asia/Singapore nodes.
-		if len(candidates) == 0 || candidates[0].RTTMs > 250 {
+		if len(candidates) > 0 && candidates[0].RTTMs <= 250 {
+			usedCache = true
+		} else {
 			candidates = scanWarpEndpointsConcurrent(ctx, configDir, protector, acc, 112)
 		}
 		if len(candidates) == 0 {
@@ -68,103 +70,113 @@ func StartTunnel(tunFd int, configJSON string, configDir string, protector Socke
 				{Endpoint: "8.39.125.116:2408", RTTMs: 0},
 				{Endpoint: "8.39.214.54:2408", RTTMs: 0},
 				{Endpoint: "8.39.204.13:2408", RTTMs: 0},
+				{Endpoint: "162.159.192.1:2408", RTTMs: 0},
 			}
 		}
 	}
 
-	// Parallel race of top 3 lowest-RTT candidates so connection completes in ~2-4s
-	// instead of sequential 15-30s probing.
-	maxTry := 3
-	if len(candidates) < maxTry {
-		maxTry = len(candidates)
-	}
-	type raceResult struct {
-		cand   *activeTunnel
-		bps    int64
-		exitIP string
-	}
-	raceBudget := 6 * time.Second
-	if cfg.ChainExit.enabled() {
-		raceBudget = 9 * time.Second
-	}
-	raceCtx, raceCancel := context.WithTimeout(ctx, raceBudget)
-	resCh := make(chan raceResult, maxTry)
-	for i := 0; i < maxTry; i++ {
-		ep := candidates[i]
-		go func(ep EndpointResult) {
-			dev, tnet, bind, err := startWireGuardNetstack(acc, ep.Endpoint, cfg.MTU, protector)
-			if err != nil {
-				resCh <- raceResult{}
-				return
-			}
-			cand := &activeTunnel{
-				ctx:      ctx,
-				cancel:   cancel,
-				dev:      dev,
-				tnet:     tnet,
-				bind:     bind,
-				domains:  newDomainCache(),
-				cfg:      cfg,
-				endpoint: ep.Endpoint,
-				rttMs:    ep.RTTMs,
-			}
-			cand.state.Store("connecting")
-			cand.exitIP.Store("")
-			cand.exitCountry.Store("")
-			cand.exitCountryCode.Store("")
-			cand.exitCity.Store("")
-			cand.lastErr.Store("")
-
-			bps, exitIP := cand.measureSustainedSpeed(raceCtx)
-			cand.speedBps = bps
-			if exitIP != "" {
-				cand.exitIP.Store(exitIP)
-			}
-			if exitIP == "" && bps <= 0 {
-				cand.dev.Close()
-				resCh <- raceResult{}
-				return
-			}
-			resCh <- raceResult{cand: cand, bps: bps, exitIP: exitIP}
-		}(ep)
-	}
-
-	var best *activeTunnel
-	var bestBps int64 = -1
-	received := 0
-	for received < maxTry {
-		r := <-resCh
-		received++
-		if r.cand == nil {
-			continue
+	raceCandidates := func(list []EndpointResult) *activeTunnel {
+		maxTry := 5
+		if len(list) < maxTry {
+			maxTry = len(list)
 		}
-		if r.bps > bestBps {
-			if best != nil {
-				best.dev.Close()
-			}
-			best = r.cand
-			bestBps = r.bps
-		} else {
-			r.cand.dev.Close()
+		type raceResult struct {
+			cand   *activeTunnel
+			bps    int64
+			exitIP string
 		}
-		// Fast-path: immediately accept the first candidate that meets >= 384 KB/s!
-		if r.bps >= 384*1024 && r.exitIP != "" {
-			raceCancel()
-			go func(rem int) {
-				for j := 0; j < rem; j++ {
-					if extra := <-resCh; extra.cand != nil {
-						extra.cand.dev.Close()
-					}
+		raceBudget := 6 * time.Second
+		if cfg.ChainExit.enabled() {
+			raceBudget = 9 * time.Second
+		}
+		raceCtx, raceCancel := context.WithTimeout(ctx, raceBudget)
+		resCh := make(chan raceResult, maxTry)
+		for i := 0; i < maxTry; i++ {
+			ep := list[i]
+			go func(ep EndpointResult) {
+				dev, tnet, bind, err := startWireGuardNetstack(acc, ep.Endpoint, cfg.MTU, protector)
+				if err != nil {
+					resCh <- raceResult{}
+					return
 				}
-			}(maxTry - received)
-			break
+				cand := &activeTunnel{
+					ctx:      ctx,
+					cancel:   cancel,
+					dev:      dev,
+					tnet:     tnet,
+					bind:     bind,
+					domains:  newDomainCache(),
+					cfg:      cfg,
+					endpoint: ep.Endpoint,
+					rttMs:    ep.RTTMs,
+				}
+				cand.state.Store("connecting")
+				cand.exitIP.Store("")
+				cand.exitCountry.Store("")
+				cand.exitCountryCode.Store("")
+				cand.exitCity.Store("")
+				cand.lastErr.Store("")
+
+				bps, exitIP := cand.measureSustainedSpeed(raceCtx)
+				cand.speedBps = bps
+				if exitIP != "" {
+					cand.exitIP.Store(exitIP)
+				}
+				if exitIP == "" && bps <= 0 {
+					cand.dev.Close()
+					resCh <- raceResult{}
+					return
+				}
+				resCh <- raceResult{cand: cand, bps: bps, exitIP: exitIP}
+			}(ep)
+		}
+
+		var winner *activeTunnel
+		var bestBps int64 = -1
+		received := 0
+		for received < maxTry {
+			r := <-resCh
+			received++
+			if r.cand == nil {
+				continue
+			}
+			if r.bps > bestBps {
+				if winner != nil {
+					winner.dev.Close()
+				}
+				winner = r.cand
+				bestBps = r.bps
+			} else {
+				r.cand.dev.Close()
+			}
+			if r.bps >= 384*1024 && r.exitIP != "" {
+				raceCancel()
+				go func(rem int) {
+					for j := 0; j < rem; j++ {
+						if extra := <-resCh; extra.cand != nil {
+							extra.cand.dev.Close()
+						}
+					}
+				}(maxTry - received)
+				break
+			}
+		}
+		raceCancel()
+		return winner
+	}
+
+	best := raceCandidates(candidates)
+	// If cached endpoints went stale (e.g. WiFi <-> 5G switch), auto-rescan fresh 112 candidates once!
+	if best == nil && usedCache && cfg.Endpoint == "" {
+		fresh := scanWarpEndpointsConcurrent(ctx, configDir, protector, acc, 112)
+		if len(fresh) > 0 {
+			best = raceCandidates(fresh)
 		}
 	}
-	raceCancel()
 
 	if best == nil {
 		cancel()
-		return marshalErr(fmt.Errorf("all %d WARP WireGuard candidates failed data-plane check", maxTry))
+		return marshalErr(fmt.Errorf("all WARP WireGuard candidates failed data-plane check"))
 	}
 
 	_ = best.startLocalProxies()
