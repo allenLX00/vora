@@ -8,14 +8,15 @@ import android.os.ParcelFileDescriptor
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
-import java.net.HttpURLConnection
-import java.net.URL
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.util.concurrent.atomic.AtomicBoolean
 
 internal object VoraGoEngine {
     private const val FLUTTER_PREFS = "FlutterSharedPreferences"
     private const val KEY_GO_WG_ENABLED = "flutter.vora_go_wg_enabled"
-    private const val DAEMON_URL = "http://127.0.0.1:19808"
+    private const val DAEMON_HOST = "127.0.0.1"
+    private const val DAEMON_PORT = 19808
 
     private val active = AtomicBoolean(false)
     private val underlayActive = AtomicBoolean(false)
@@ -82,7 +83,7 @@ internal object VoraGoEngine {
                 put("config_dir", configDir.absolutePath)
                 if (tunSockFile != null) put("tun_sock", tunSockFile.absolutePath)
             }
-        val raw = httpPostJson("$DAEMON_URL/start", req.toString(), timeoutMs = 28_000)
+        val raw = httpPostJson("/start", req.toString(), timeoutMs = 28_000)
         android.util.Log.i("VoraGoCore", "start result=$raw")
         return try {
             val st = JSONObject(raw)
@@ -117,7 +118,7 @@ internal object VoraGoEngine {
                 put("config_dir", configDir.absolutePath)
             }
         android.util.Log.i("VoraGoCore", "startUnderlay (out-of-process WARP proxy-only for Psiphon)")
-        val raw = httpPostJson("$DAEMON_URL/start", req.toString(), timeoutMs = 25_000)
+        val raw = httpPostJson("/start", req.toString(), timeoutMs = 25_000)
         android.util.Log.i("VoraGoCore", "startUnderlay result=$raw")
         val ok = runCatching { JSONObject(raw).optString("state") == "connected" }.getOrDefault(false)
         underlayActive.set(ok)
@@ -136,7 +137,7 @@ internal object VoraGoEngine {
                 put("psiphon_port", psiphonSocksPort)
                 if (tunSockFile != null) put("tun_sock", tunSockFile.absolutePath)
             }
-        val raw = httpPostJson("$DAEMON_URL/attach_psiphon", req.toString(), timeoutMs = 10_000)
+        val raw = httpPostJson("/attach_psiphon", req.toString(), timeoutMs = 10_000)
         android.util.Log.i("VoraGoCore", "attachPsiphonTun port=$psiphonSocksPort result=$raw")
         return try {
             val st = JSONObject(raw)
@@ -157,7 +158,7 @@ internal object VoraGoEngine {
         val wasActive = active.getAndSet(false)
         val wasUnderlay = underlayActive.getAndSet(false)
         if (!wasActive && !wasUnderlay && daemonProcess == null) return true
-        runCatching { httpPostJson("$DAEMON_URL/stop", "{}", timeoutMs = 2_000) }
+        runCatching { httpPostJson("/stop", "{}", timeoutMs = 2_000) }
         synchronized(lock) {
             runCatching { daemonProcess?.destroy() }
             daemonProcess = null
@@ -173,7 +174,7 @@ internal object VoraGoEngine {
     fun snapshotJson(): String {
         val raw =
             if (active.get()) {
-                runCatching { httpGet("$DAEMON_URL/status", timeoutMs = 1_500) }
+                runCatching { httpGet("/status", timeoutMs = 1_500) }
                     .getOrDefault("""{"state":"disconnected"}""")
             } else {
                 """{"state":"disconnected"}"""
@@ -366,48 +367,50 @@ internal object VoraGoEngine {
 
     private fun isDaemonHealthy(): Boolean =
         runCatching {
-            val conn = URL("$DAEMON_URL/health").openConnection() as HttpURLConnection
-            conn.connectTimeout = 500
-            conn.readTimeout = 500
-            try {
-                conn.responseCode == 200
-            } finally {
-                conn.disconnect()
-            }
+            httpGet("/health", timeoutMs = 600).trim() == "ok"
         }.getOrDefault(false)
 
+    // Raw loopback TCP socket bypasses Android's NetworkSecurityConfig cleartext
+    // restriction on HttpURLConnection (targetSdk 36 blocks http://127.0.0.1).
     private fun httpGet(
-        urlStr: String,
+        path: String,
         timeoutMs: Int,
     ): String {
-        val conn = URL(urlStr).openConnection() as HttpURLConnection
-        conn.connectTimeout = timeoutMs
-        conn.readTimeout = timeoutMs
-        return try {
-            conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-        } finally {
-            conn.disconnect()
+        Socket().use { sock ->
+            sock.connect(InetSocketAddress(DAEMON_HOST, DAEMON_PORT), timeoutMs)
+            sock.soTimeout = timeoutMs
+            val req = "GET $path HTTP/1.1\r\nHost: $DAEMON_HOST:$DAEMON_PORT\r\nConnection: close\r\n\r\n"
+            sock.getOutputStream().write(req.toByteArray(Charsets.UTF_8))
+            sock.getOutputStream().flush()
+            val raw = sock.getInputStream().bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val idx = raw.indexOf("\r\n\r\n")
+            return if (idx >= 0) raw.substring(idx + 4) else raw
         }
     }
 
     private fun httpPostJson(
-        urlStr: String,
+        path: String,
         body: String,
         timeoutMs: Int,
     ): String =
         runCatching {
-            val conn = URL(urlStr).openConnection() as HttpURLConnection
-            conn.requestMethod = "POST"
-            conn.doOutput = true
-            conn.connectTimeout = 5_000
-            conn.readTimeout = timeoutMs
-            conn.setRequestProperty("Content-Type", "application/json")
-            try {
-                conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
-                val stream = if (conn.responseCode in 200..299) conn.inputStream else conn.errorStream
-                stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: """{"state":"error"}"""
-            } finally {
-                conn.disconnect()
+            val payload = body.toByteArray(Charsets.UTF_8)
+            Socket().use { sock ->
+                sock.connect(InetSocketAddress(DAEMON_HOST, DAEMON_PORT), 5_000)
+                sock.soTimeout = timeoutMs
+                val hdr =
+                    "POST $path HTTP/1.1\r\n" +
+                        "Host: $DAEMON_HOST:$DAEMON_PORT\r\n" +
+                        "Content-Type: application/json\r\n" +
+                        "Content-Length: ${payload.size}\r\n" +
+                        "Connection: close\r\n\r\n"
+                val out = sock.getOutputStream()
+                out.write(hdr.toByteArray(Charsets.UTF_8))
+                out.write(payload)
+                out.flush()
+                val raw = sock.getInputStream().bufferedReader(Charsets.UTF_8).use { it.readText() }
+                val idx = raw.indexOf("\r\n\r\n")
+                if (idx >= 0) raw.substring(idx + 4) else raw
             }
         }.getOrDefault("""{"state":"error","error":"daemon request failed"}""")
 
