@@ -270,6 +270,7 @@
       set.vpnGate ? 1 : 0, set.vpnGateRegion, set.vpnGatePin,
       set.psiphon ? 1 : 0, set.psiphonRegion,
       set.proton ? 1 : 0, set.protonRegion, set.protonServerId,
+      set.customExit ? 1 : 0, set.customExitUrl || "",
       set.ipFamily, set.autoStart ? 1 : 0, set.autoConnect ? 1 : 0,
       (set.starredEndpoints || []).length, (set.starredNodes || []).length
     ].join("|");
@@ -506,6 +507,7 @@
         set.proto, set.connMode, set.activeProxy, set.outerProto, set.innerProto,
         set.vpnGate ? 1 : 0, set.vpnGateRegion, set.psiphon ? 1 : 0, set.psiphonRegion,
         set.proton ? 1 : 0, set.protonRegion, set.theme,
+        set.customExit ? 1 : 0, set.customExitUrl || "",
         sess.exitIP, sess.exitIPv6, sess.exitCountry, sess.exitCountryCode, sess.exitPurity,
         sess.proxyWarn, sess.lanIP, sess.endpoint
       ].join("|");
@@ -532,6 +534,7 @@
         set.vpnGate ? 1 : 0, set.vpnGateRegion, set.vpnGatePin,
         set.psiphon ? 1 : 0, set.psiphonRegion,
         set.proton ? 1 : 0, set.protonRegion, set.protonServerId,
+      set.customExit ? 1 : 0, set.customExitUrl || "",
         c.geoReady ? 1 : 0, c.geoBusy ? 1 : 0,
         vg.busy ? 1 : 0, vg.probeBusy ? 1 : 0, (vg.countries || []).length, (vg.nodes || []).length, vg.note || "", vg.refreshedAt || 0,
         ps.ready ? 1 : 0, ps.binaryReady ? 1 : 0, ps.configReady ? 1 : 0, ps.downloadBusy ? 1 : 0, ps.note || "", (ps.regions || []).length,
@@ -658,6 +661,7 @@
     if (set.vpnGate) chainNames.push(`OpenVPN${set.vpnGateRegion ? ` (${set.vpnGateRegion})` : ""}`);
     if (set.psiphon) chainNames.push(`Psiphon${set.psiphonRegion ? ` (${set.psiphonRegion})` : ""}`);
     if (set.proton) chainNames.push(`Proton VPN${set.protonRegion ? ` (${set.protonRegion})` : ""}`);
+    if (set.customExit) chainNames.push(set.customExitUrl ? `${t("custom_exit")} (${set.customExitUrl.replace(/:\/\/[^@]+@/, "://")})` : t("custom_exit"));
     const protoName = isSub
       ? (set.activeProxy || (lang() === "en" ? "Subscription" : "订阅节点"))
       : ((PROTO_OPTIONS.find((p) => p.id === (set.proto || "awg")) || { label: "WireGuard" }).label);
@@ -1326,6 +1330,31 @@
           <h2 class="panel-title">${t("chain_exits_card")}</h2>
         </div>
 
+        <!-- Custom HTTP / SOCKS5 Exit -->
+        <div class="panel" style="background:var(--surface-low);margin-bottom:14px">
+          <div class="panel-pad">
+            <div class="panel-header" style="margin-bottom:8px">
+              <div style="display:flex;align-items:center;gap:10px">
+                <img class="provider-icon light-ink" src="./assets/icons/warp-wireguard.svg" alt="">
+                <span class="panel-title">${t("custom_exit_title")}</span>
+                <span class="badge ${set.customExit && set.customExitUrl ? "success" : ""}">${set.customExit && set.customExitUrl ? t("custom_exit_enabled") : t("custom_exit_not_set")}</span>
+              </div>
+              <div class="list-toolbar">
+                <label class="switch">
+                  <input type="checkbox" id="sw-custom-exit" ${set.customExit ? "checked" : ""} ${set.connMode === "subscription" ? "disabled" : ""}>
+                  <span class="switch-track"></span>
+                </label>
+              </div>
+            </div>
+            <p class="page-subtitle" style="margin-bottom:10px">${t("custom_exit_desc")}</p>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+              <input type="text" class="input mono" id="in-custom-exit-url" style="flex:1;min-width:260px" value="${esc(set.customExitUrl || "")}" placeholder="${esc(t("custom_exit_placeholder"))}" autocomplete="off">
+              <button type="button" class="btn sm primary" id="btn-custom-exit-save">${t("custom_exit_save")}</button>
+              ${set.customExitUrl ? `<button type="button" class="btn sm" id="btn-custom-exit-clear">${t("custom_exit_clear")}</button>` : ""}
+            </div>
+          </div>
+        </div>
+
         <!-- VPN Gate -->
         <div class="panel" style="background:var(--surface-low);margin-bottom:14px">
           <div class="panel-pad">
@@ -1482,6 +1511,31 @@
       const id = b.dataset.vgPin;
       api("POST", "/api/vpngate/select", { id: set.vpnGatePin === id ? "" : id });
     }));
+
+    document.getElementById("sw-custom-exit")?.addEventListener("change", (e) => {
+      const on = !!e.target.checked;
+      if (on && !(set.customExitUrl || document.getElementById("in-custom-exit-url")?.value?.trim())) {
+        toast(t("custom_exit_invalid"), true);
+        e.target.checked = false;
+        return;
+      }
+      const url = (document.getElementById("in-custom-exit-url")?.value || set.customExitUrl || "").trim();
+      api("PUT", "/api/settings", on ? { customExitUrl: url, customExit: true } : { customExit: false })
+        .then(() => toast(t("saved")))
+        .catch((err) => { e.target.checked = !on; toast(err?.message || String(err), true); });
+    });
+    document.getElementById("btn-custom-exit-save")?.addEventListener("click", () => {
+      const url = (document.getElementById("in-custom-exit-url")?.value || "").trim();
+      if (!url) { toast(t("custom_exit_invalid"), true); return; }
+      api("PUT", "/api/settings", { customExitUrl: url, customExit: true })
+        .then(() => toast(t("saved")))
+        .catch((err) => toast(err?.message || String(err), true));
+    });
+    document.getElementById("btn-custom-exit-clear")?.addEventListener("click", () => {
+      api("PUT", "/api/settings", { customExitUrl: "", customExit: false })
+        .then(() => toast(t("saved")))
+        .catch((err) => toast(err?.message || String(err), true));
+    });
 
     document.getElementById("sel-psiphon-region")?.addEventListener("change", (e) => api("PUT", "/api/settings", { psiphonRegion: e.target.value }));
     document.getElementById("btn-psiphon-refresh")?.addEventListener("click", () => api("POST", "/api/psiphon/refresh").then(() => toast(t("saved"))).catch((err) => toast(err?.message || String(err), true)));
