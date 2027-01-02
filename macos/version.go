@@ -18,8 +18,8 @@ import (
 // the releases, the issue tracker, the notices and the licence — points here,
 // so no card ever sends the user hunting through a local folder.
 const (
-	repoOwner = "hezhanleiok"
-	repoName  = "xehn"
+	repoOwner = "allenLX00"
+	repoName  = "vora"
 	repoURL   = "https://github.com/" + repoOwner + "/" + repoName
 
 	repoReleasesURL = repoURL + "/releases"
@@ -41,7 +41,7 @@ const (
 )
 
 // Set through -ldflags "-X main.version=" from the git tag; see VERSIONING.md.
-var version = "4.6.18"
+var version = "4.6.21"
 
 // windowsGUIBuild is "1" only in the -H windowsgui build (pack.ps1 injects
 // it). The UAC proxy helper may only run from that build: relaunching a

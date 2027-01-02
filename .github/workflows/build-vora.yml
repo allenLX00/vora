@@ -12,7 +12,7 @@ permissions:
   contents: write
 
 env:
-  APP_VERSION: "4.6.20"
+  APP_VERSION: "4.6.21"
   GO_VERSION: "1.26.3"
   MIHOMO_VERSION: "v1.19.34"
 
@@ -258,7 +258,14 @@ jobs:
           set -euo pipefail
           mkdir -p dist-release
           cp release-artifacts/VORA-Windows-amd64/*.zip dist-release/
-          cp release-artifacts/VORA-macOS-Native/*.zip dist-release/
+          for f in release-artifacts/VORA-macOS-Native/*.zip; do
+            base="$(basename "$f")"
+            if [[ "$base" == XEHN-Native-* ]]; then
+              cp "$f" "dist-release/VORA-v${APP_VERSION}-macos-arm64.zip"
+            else
+              cp "$f" "dist-release/$base"
+            fi
+          done
           cp release-artifacts/VORA-Android-arm64-v8a/app-release.apk "dist-release/VORA-v${APP_VERSION}-android-arm64-v8a.apk"
           (cd dist-release && sha256sum * > SHA256SUMS.txt)
           ls -lh dist-release/
